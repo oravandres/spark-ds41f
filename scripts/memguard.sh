@@ -11,6 +11,8 @@ set -euo pipefail
 : "${MEMGUARD_EVIDENCE_DIR:=/var/log/spark-memguard}"
 : "${MEMGUARD_PROC_DIR:=/proc}"
 : "${MEMGUARD_MEMINFO_FILE:=$MEMGUARD_PROC_DIR/meminfo}"
+: "${MEMGUARD_DOCKER_TIMEOUT_SECONDS:=5}"
+: "${MEMGUARD_LOGGER_TIMEOUT_SECONDS:=5}"
 
 if ! [[ "$THRESHOLD_GIB" =~ ^[1-9][0-9]*$ ]]; then
   echo "THRESHOLD_GIB must be a positive integer" >&2
@@ -33,6 +35,14 @@ if ((MEMGUARD_WARN_GIB > 0 && MEMGUARD_WARN_GIB <= THRESHOLD_GIB)); then
   echo "MEMGUARD_WARN_GIB must exceed THRESHOLD_GIB" >&2
   exit 2
 fi
+if ! [[ "$MEMGUARD_DOCKER_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "MEMGUARD_DOCKER_TIMEOUT_SECONDS must be a positive integer" >&2
+  exit 2
+fi
+if ! [[ "$MEMGUARD_LOGGER_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "MEMGUARD_LOGGER_TIMEOUT_SECONDS must be a positive integer" >&2
+  exit 2
+fi
 
 threshold_kib=$((THRESHOLD_GIB * 1024 * 1024))
 warn_kib=$((MEMGUARD_WARN_GIB * 1024 * 1024))
@@ -45,9 +55,26 @@ previous_at=
 container_pid=
 container_starttime=
 
+# Run a command with a bounded timeout when GNU/BSD timeout is available.
+run_timeout() {
+  local secs=$1
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+
+# Best-effort syslog logging: never delays or aborts containment under set -e.
+log_msg() {
+  run_timeout "$MEMGUARD_LOGGER_TIMEOUT_SECONDS" logger "$@" 2>/dev/null || true
+}
+
 # Read field 22 (starttime) from /proc/<pid>/stat with pure bash builtins (no forks).
+# Rejects dead/zombie process states (Z/X/x) and non-numeric starttimes.
 read_pid_starttime() {
-  local pid=$1 stat_line after_comm
+  local pid=$1 stat_line after_comm state
   local -a fields
   pid_starttime=
   [[ -r "$MEMGUARD_PROC_DIR/$pid/stat" ]] || return 1
@@ -55,8 +82,32 @@ read_pid_starttime() {
   after_comm=${stat_line##*) }
   [[ "$after_comm" != "$stat_line" ]] || return 1
   read -r -a fields <<<"$after_comm"
-  [[ -n "${fields[19]:-}" ]] || return 1
+  state=${fields[0]:-}
+  case "$state" in
+    ""|Z|X|x) return 1 ;;
+  esac
+  [[ "${fields[19]:-}" =~ ^[0-9]+$ ]] || return 1
   pid_starttime=${fields[19]}
+}
+
+# Bounded container stop; falls back to signaling the verified host PID only on real /proc.
+kill_container() {
+  local target=$1
+  kill_rc=0
+  kill_err=
+  set +e
+  kill_err=$(run_timeout "$MEMGUARD_DOCKER_TIMEOUT_SECONDS" docker kill --signal KILL "$target" 2>&1 >/dev/null)
+  kill_rc=$?
+  set -e
+  if ((kill_rc != 0)); then
+    if [[ "$MEMGUARD_PROC_DIR" == "/proc" && -n "$container_pid" && -n "$container_starttime" ]]; then
+      if read_pid_starttime "$container_pid" && [[ "$pid_starttime" == "$container_starttime" ]]; then
+        kill -KILL "$container_pid" 2>/dev/null || true
+        kill_err="${kill_err:+$kill_err; }attempted direct SIGKILL to verified PID $container_pid"
+      fi
+    fi
+  fi
+  return 0
 }
 
 # Read MemAvailable (KiB) directly from /proc/meminfo with pure bash builtins (no forks).
@@ -76,7 +127,7 @@ read_mem_available_kib() {
 # After a kill, what `docker rm -f` would otherwise destroy: the breach's meminfo, the
 # largest host processes, the container's state and its log. Never delays the kill.
 save_evidence() {
-  local meminfo=$1 stamp dir
+  local meminfo=$1 stop_rc=${2:-0} stop_err=${3:-} stamp dir
   umask 077
   stamp="${CONTAINER_NAME}-$(date -u +%Y%m%dT%H%M%SZ)"
   dir="$MEMGUARD_EVIDENCE_DIR/$stamp"
@@ -85,16 +136,19 @@ save_evidence() {
     if ! mkdir -p "$dir" 2>/dev/null; then
       dir="${XDG_RUNTIME_DIR:-/tmp}/spark-memguard/$stamp"
       if ! mkdir -p "$dir" 2>/dev/null; then
-        logger -t spark-memguard "cannot create evidence directory for the kill of $CONTAINER_NAME" || true
+        log_msg -t spark-memguard "cannot create evidence directory for the kill of $CONTAINER_NAME"
         return 0
       fi
     fi
   fi
   printf '%s\n' "$meminfo" >"$dir/meminfo.txt" 2>/dev/null || true
   ps -eo pid,rss,vsz,comm --sort=-rss 2>/dev/null | head -n 25 >"$dir/ps-rss.txt" || true
-  timeout 30 docker inspect --format '{{json .State}}' "$CONTAINER_NAME" >"$dir/inspect.json" 2>/dev/null || true
-  timeout 60 docker logs --timestamps --tail 2000 "$CONTAINER_NAME" >"$dir/container.log" 2>&1 || true
-  logger -t spark-memguard "evidence for the kill of $CONTAINER_NAME: $dir" || true
+  run_timeout "$MEMGUARD_DOCKER_TIMEOUT_SECONDS" docker inspect --format '{{json .State}}' "$CONTAINER_NAME" >"$dir/inspect.json" 2>/dev/null || true
+  run_timeout "$MEMGUARD_DOCKER_TIMEOUT_SECONDS" docker logs --timestamps --tail 2000 "$CONTAINER_NAME" >"$dir/container.log" 2>&1 || true
+  if [[ "$stop_rc" != "0" ]]; then
+    printf 'docker_kill_exit=%s\n%s\n' "$stop_rc" "$stop_err" >"$dir/kill-error.txt" 2>/dev/null || true
+  fi
+  log_msg -t spark-memguard "evidence for the kill of $CONTAINER_NAME: $dir"
 }
 
 while true; do
@@ -105,7 +159,7 @@ while true; do
   else
     container_pid=
     container_starttime=
-    if ! inspect_out=$(docker inspect --format '{{.State.Running}} {{.State.Pid}}{{if not .State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.State.FinishedAt}} {{.Image}}{{end}}' "$CONTAINER_NAME" 2>/dev/null); then
+    if ! inspect_out=$(run_timeout "$MEMGUARD_DOCKER_TIMEOUT_SECONDS" docker inspect --format '{{.State.Running}} {{.State.Pid}}{{if not .State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.State.FinishedAt}} {{.Image}}{{end}}' "$CONTAINER_NAME" 2>/dev/null); then
       inspectable=false
       running=
     else
@@ -118,9 +172,16 @@ while true; do
     fi
   fi
   if [[ "$inspectable" == "false" && "$observed_running" == "true" ]]; then
-    logger -t spark-memguard \
+    { meminfo=$(<"$MEMGUARD_MEMINFO_FILE"); } 2>/dev/null || meminfo=
+    kill_container "$CONTAINER_NAME"
+    log_msg -t spark-memguard \
       "cannot inspect $CONTAINER_NAME after startup during $MEMGUARD_PHASE; failing closed"
-    docker kill --signal KILL "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    if [[ "$kill_rc" != "0" ]]; then
+      printf '%s\n' "failed to kill $CONTAINER_NAME during inspect failure (exit=$kill_rc): $kill_err" >&2
+      log_msg -p daemon.err -t spark-memguard \
+        "failed to kill $CONTAINER_NAME during inspect failure (exit=$kill_rc): $kill_err"
+      save_evidence "$meminfo" "$kill_rc" "$kill_err"
+    fi
     exit 1
   fi
   if [[ "$running" == "true" ]]; then
@@ -133,12 +194,12 @@ while true; do
       message="unexpected exit of $CONTAINER_NAME during steady serving (container exit=${exit_code:-unknown})"
       message+=" oom=${oom:-unknown} finished=${finished:-unknown} image_id=${image_id:-unknown}"
       printf '%s\n' "$message" >&2
-      logger -p daemon.err -t spark-memguard "$message" || true
+      log_msg -p daemon.err -t spark-memguard "$message"
       exit 1
     fi
     exit 0
   elif ((SECONDS >= deadline)); then
-    logger -t spark-memguard \
+    log_msg -t spark-memguard \
       "$CONTAINER_NAME did not start within ${WAIT_FOR_CONTAINER_SECONDS}s; leaving no unbounded watcher"
     exit 1
   fi
@@ -154,10 +215,20 @@ while true; do
     fi
   done
   if [[ -z "$available_kib" || ! "$available_kib" =~ ^[0-9]+$ ]]; then
-    logger -t spark-memguard \
-      "cannot read MemAvailable during $MEMGUARD_PHASE; failing closed"
     if [[ "$running" == "true" ]]; then
-      docker kill --signal KILL "$CONTAINER_NAME" >/dev/null
+      { meminfo=$(<"$MEMGUARD_MEMINFO_FILE"); } 2>/dev/null || meminfo=
+      kill_container "$CONTAINER_NAME"
+      log_msg -t spark-memguard \
+        "cannot read MemAvailable during $MEMGUARD_PHASE; failing closed"
+      if [[ "$kill_rc" != "0" ]]; then
+        printf '%s\n' "failed to kill $CONTAINER_NAME on unreadable meminfo (exit=$kill_rc): $kill_err" >&2
+        log_msg -p daemon.err -t spark-memguard \
+          "failed to kill $CONTAINER_NAME on unreadable meminfo (exit=$kill_rc): $kill_err"
+        save_evidence "$meminfo" "$kill_rc" "$kill_err"
+      fi
+    else
+      log_msg -t spark-memguard \
+        "cannot read MemAvailable during $MEMGUARD_PHASE; failing closed"
     fi
     exit 1
   fi
@@ -181,19 +252,23 @@ while true; do
     fi
     if [[ "$running" == "true" ]]; then
       { meminfo=$(<"$MEMGUARD_MEMINFO_FILE"); } 2>/dev/null || meminfo=
-      logger -t spark-memguard "killing $CONTAINER_NAME during $MEMGUARD_PHASE: $breach"
-      docker kill --signal KILL "$CONTAINER_NAME" >/dev/null
-      save_evidence "$meminfo"
+      kill_container "$CONTAINER_NAME"
+      log_msg -t spark-memguard "killing $CONTAINER_NAME during $MEMGUARD_PHASE: $breach"
+      if [[ "$kill_rc" != "0" ]]; then
+        printf '%s\n' "failed to kill $CONTAINER_NAME (exit=$kill_rc): $kill_err" >&2
+        log_msg -p daemon.err -t spark-memguard \
+          "failed to kill $CONTAINER_NAME (exit=$kill_rc): $kill_err"
+      fi
+      save_evidence "$meminfo" "$kill_rc" "$kill_err"
     else
-      logger -t spark-memguard "refusing to wait for $CONTAINER_NAME during $MEMGUARD_PHASE: $breach"
+      log_msg -t spark-memguard "refusing to wait for $CONTAINER_NAME during $MEMGUARD_PHASE: $breach"
     fi
     exit 1
   fi
   if ((warn_kib > 0 && available_kib < warn_kib)); then
     if [[ "$warned" == "false" ]]; then
-      logger -t spark-memguard \
-        "low headroom on $CONTAINER_NAME during $MEMGUARD_PHASE: MemAvailable ${available_kib} KiB below the ${warn_kib} KiB warn line (kill line ${threshold_kib} KiB)" ||
-        true
+      log_msg -t spark-memguard \
+        "low headroom on $CONTAINER_NAME during $MEMGUARD_PHASE: MemAvailable ${available_kib} KiB below the ${warn_kib} KiB warn line (kill line ${threshold_kib} KiB)"
       warned=true
     fi
   else

@@ -791,7 +791,106 @@ def defragment_before_start(cluster: dict) -> bool:
     return cluster.get("host", {}).get("defragment_before_start", True) is not False
 
 
-def defragment_buddy_memory(nodes: dict, target_nodes: list[dict]) -> None:
+def defragment_buddy_script(
+    *,
+    hp_root: str = "/sys/kernel/mm/hugepages",
+    meminfo: str = "/proc/meminfo",
+    drop_caches: str = "/proc/sys/vm/drop_caches",
+    compact_mem: str = "/proc/sys/vm/compact_memory",
+) -> str:
+    """POSIX shell script to drop caches, compact memory, and sweep empty hugepage pools.
+
+    Pools with an existing reservation (``nr_hugepages > 0``) are skipped untouched.
+    Every modified pool's prior count is restored and verified on normal completion and
+    via a signal/EXIT trap on interruption (exit 41 on pre-write inspect failure, 42 on
+    failed/partial restoration).
+    """
+    return (
+        "set -u; "
+        f"hp_root={shlex.quote(hp_root)}; "
+        f"meminfo={shlex.quote(meminfo)}; "
+        f"drop_caches={shlex.quote(drop_caches)}; "
+        f"compact_mem={shlex.quote(compact_mem)}; "
+        'modified=""; restore_err=0; in_cleanup=0; '
+        "restore_pools() { "
+        "for entry in $modified; do "
+        'p=${entry%%=*}; prior=${entry#*=}; '
+        'cur=$(cat "$p" 2>/dev/null) || cur=""; '
+        'if [ "$cur" != "$prior" ]; then '
+        'echo "$prior" > "$p" 2>/dev/null || restore_err=1; '
+        'cur=$(cat "$p" 2>/dev/null) || cur=""; '
+        "fi; "
+        'if [ "$cur" != "$prior" ]; then '
+        'echo "HUGEPAGE_RESTORE_FAILED:$p:expected=$prior:actual=${cur:-unreadable}" >&2; '
+        "restore_err=1; "
+        "fi; "
+        "done; "
+        "return $restore_err; "
+        "}; "
+        "cleanup() { "
+        "rc=$?; "
+        'if [ "$in_cleanup" -eq 1 ]; then exit 42; fi; '
+        "in_cleanup=1; "
+        "trap - EXIT HUP INT TERM; "
+        "if ! restore_pools; then exit 42; fi; "
+        'if [ -n "$modified" ]; then echo "HUGEPAGE_RESTORE_VERIFIED" >&2; fi; '
+        'if [ "$rc" -ne 0 ]; then exit "$rc"; fi; '
+        "}; "
+        "trap 'cleanup' EXIT; "
+        "trap 'exit 129' HUP; "
+        "trap 'exit 130' INT; "
+        "trap 'exit 143' TERM; "
+        "sweep_pool() { "
+        'p="$1"; kb="$2"; passes="$3"; '
+        '[ -e "$p" ] || return 0; '
+        'if [ ! -r "$p" ] || [ ! -w "$p" ]; then '
+        'echo "HUGEPAGE_INSPECT_FAILED:$p" >&2; return 41; fi; '
+        'prior=$(cat "$p" 2>/dev/null) || { echo "HUGEPAGE_INSPECT_FAILED:$p" >&2; return 41; }; '
+        'case "$prior" in '
+        "''|*[!0-9]*) echo \"HUGEPAGE_INSPECT_FAILED:$p:value=$prior\" >&2; return 41 ;; "
+        "esac; "
+        'if [ "$prior" -gt 0 ]; then return 0; fi; '
+        "_pass=1; "
+        'while [ "$_pass" -le "$passes" ]; do '
+        'cnt=$(awk -v kb="$kb" \'/^MemFree:/{v=int(($2-4194304)/kb); if (v>0) print v}\' "$meminfo" 2>/dev/null); '
+        'if [ -n "$cnt" ] && [ "$cnt" -gt 0 ] 2>/dev/null; then '
+        'case " $modified " in '
+        '*" $p=$prior "*) ;; '
+        '*) modified="$modified $p=$prior" ;; '
+        "esac; "
+        'echo "HUGEPAGE_WRITE_STARTED:$p" >&2; '
+        'echo "$cnt" > "$p" 2>/dev/null || true; '
+        'echo "$prior" > "$p" 2>/dev/null || { echo "HUGEPAGE_RESTORE_FAILED:$p:write_error" >&2; return 42; }; '
+        'cur=$(cat "$p" 2>/dev/null) || cur=""; '
+        'if [ "$cur" != "$prior" ]; then '
+        'echo "HUGEPAGE_RESTORE_FAILED:$p:expected=$prior:actual=${cur:-unreadable}" >&2; '
+        "return 42; "
+        "fi; "
+        "fi; "
+        'if [ "$passes" -gt 1 ] && [ "$_pass" -eq 1 ]; then '
+        'echo 1 > "$compact_mem" 2>/dev/null || true; '
+        "fi; "
+        "_pass=$((_pass + 1)); "
+        "done; "
+        "return 0; "
+        "}; "
+        'sync; echo 3 > "$drop_caches" || exit 1; '
+        'sweep_pool "$hp_root/hugepages-2048kB/nr_hugepages" 2048 1 || exit $?; '
+        'echo 1 > "$compact_mem" || exit 1; '
+        'if [ -e "$hp_root/hugepages-524288kB/nr_hugepages" ]; then '
+        'sweep_pool "$hp_root/hugepages-524288kB/nr_hugepages" 524288 2 || exit $?; '
+        'elif [ -e "$hp_root/hugepages-32768kB/nr_hugepages" ]; then '
+        'sweep_pool "$hp_root/hugepages-32768kB/nr_hugepages" 32768 2 || exit $?; '
+        "fi"
+    )
+
+
+def defragment_buddy_memory(
+    nodes: dict,
+    target_nodes: list[dict],
+    *,
+    fail_on_inspect_error: bool = False,
+) -> None:
     """Drop reclaimable VFS page/slab caches and compact buddy memory on stopped nodes.
 
     On GB10 UMA, clean VFS page-cache and dentry pages scattered across 2 MiB
@@ -802,55 +901,42 @@ def defragment_buddy_memory(nodes: dict, target_nodes: list[dict]) -> None:
     compaction and the 512 MiB hugepage sweep; without that flip, SLUB sprays
     unreclaimable slabs across the empty ``Unmovable`` pageblocks and collapses
     ``O13`` to 0 across restarts.
-    Runs only after any existing serving container has stopped and before rank launch.
+    Pools with pre-existing reservations are skipped, and any post-write restoration
+    failure or interruption raises ``RuntimeError`` so callers can block launch or
+    report stop cleanup failure.
     """
     if not target_nodes:
         return
+    script = defragment_buddy_script()
 
-    def compact_one(node: dict) -> str | None:
-        res = run_ssh(
-            nodes,
-            node,
-            "sudo",
-            "-n",
-            "sh",
-            "-c",
-            "sync; echo 3 > /proc/sys/vm/drop_caches; "
-            "if [ -w /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages ]; then "
-            "hp2m=$(awk '/^MemFree:/{v=int(($2-4194304)/2048); if (v>0) print v}' /proc/meminfo 2>/dev/null); "
-            "if [ -n \"$hp2m\" ] && [ \"$hp2m\" -gt 0 ] 2>/dev/null; then "
-            "echo \"$hp2m\" > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages 2>/dev/null || true; "
-            "echo 0 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages 2>/dev/null || true; "
-            "fi; fi; "
-            "echo 1 > /proc/sys/vm/compact_memory; "
-            "if [ -w /sys/kernel/mm/hugepages/hugepages-524288kB/nr_hugepages ]; then "
-            "for _pass in 1 2; do "
-            "hp512=$(awk '/^MemFree:/{v=int(($2-4194304)/524288); if (v>0) print v}' /proc/meminfo 2>/dev/null); "
-            "if [ -n \"$hp512\" ] && [ \"$hp512\" -gt 0 ] 2>/dev/null; then "
-            "echo \"$hp512\" > /sys/kernel/mm/hugepages/hugepages-524288kB/nr_hugepages 2>/dev/null || true; "
-            "echo 0 > /sys/kernel/mm/hugepages/hugepages-524288kB/nr_hugepages 2>/dev/null || true; "
-            "fi; "
-            "if [ \"$_pass\" -eq 1 ]; then echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true; fi; "
-            "done; "
-            "elif [ -w /sys/kernel/mm/hugepages/hugepages-32768kB/nr_hugepages ]; then "
-            "for _pass in 1 2; do "
-            "hp32=$(awk '/^MemFree:/{v=int(($2-4194304)/32768); if (v>0) print v}' /proc/meminfo 2>/dev/null); "
-            "if [ -n \"$hp32\" ] && [ \"$hp32\" -gt 0 ] 2>/dev/null; then "
-            "echo \"$hp32\" > /sys/kernel/mm/hugepages/hugepages-32768kB/nr_hugepages 2>/dev/null || true; "
-            "echo 0 > /sys/kernel/mm/hugepages/hugepages-32768kB/nr_hugepages 2>/dev/null || true; "
-            "fi; "
-            "if [ \"$_pass\" -eq 1 ]; then echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true; fi; "
-            "done; fi",
-        )
-        if res.returncode:
-            detail = (res.stderr or res.stdout).strip() or f"exit {res.returncode}"
-            return f"{node['name']}: buddy memory defragmentation skipped ({detail})"
-        return None
+    def compact_one(node: dict) -> tuple[str | None, str | None]:
+        try:
+            res = run_ssh(nodes, node, "sudo", "-n", "sh", "-c", script)
+        except Exception as exc:
+            return "error", f"{node['name']}: buddy memory defragmentation outcome uncertain ({exc})"
+        if not res.returncode:
+            return None, None
+        output = f"{res.stderr or ''}\n{res.stdout or ''}"
+        detail = (res.stderr or res.stdout).strip() or f"exit {res.returncode}"
+        write_started = "HUGEPAGE_WRITE_STARTED:" in output
+        restore_verified = "HUGEPAGE_RESTORE_VERIFIED" in output
+        restore_failed = res.returncode == 42 or "HUGEPAGE_RESTORE_FAILED:" in output
+        interrupted_or_lost = res.returncode == 255 or res.returncode >= 128
+        inspect_failed = res.returncode == 41 or "HUGEPAGE_INSPECT_FAILED:" in output
+        if restore_failed or interrupted_or_lost or (write_started and not restore_verified):
+            return "error", f"{node['name']}: hugepage restoration uncertain or failed ({detail})"
+        if inspect_failed and fail_on_inspect_error:
+            return "error", f"{node['name']}: hugepage pool inspection failed ({detail})"
+        return "warn", f"{node['name']}: buddy memory defragmentation skipped ({detail})"
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(target_nodes)) as pool:
-        warnings = [w for w in pool.map(compact_one, target_nodes) if w]
+        outcomes = list(pool.map(compact_one, target_nodes))
+    warnings = [msg for kind, msg in outcomes if kind == "warn" and msg]
+    errors = [msg for kind, msg in outcomes if kind == "error" and msg]
     for warning in warnings:
         print(f"WARN: {warning}", file=sys.stderr, flush=True)
+    if errors:
+        raise RuntimeError("; ".join(errors))
 
 
 STARTUP_REPORT_SECONDS = 60
@@ -1047,20 +1133,91 @@ def restore_containers(
     started: list[dict],
 ) -> None:
     name = cluster["container"]["name"]
+    started_by_name = {node["name"]: node for node in started}
+    still_live: set[str] = set()
+    already_restored: set[str] = set()
+    removed_nodes: list[dict] = []
+
+    # 1. Stop/remove candidate containers first while their startup memguards stay active.
+    for node in started_by_name.values():
+        backup = backups.get(node["name"])
+        if backup:
+            has_backup = run_ssh(nodes, node, "docker", "inspect", backup).returncode == 0
+            if not has_backup and run_ssh(nodes, node, "docker", "inspect", name).returncode == 0:
+                already_restored.add(node["name"])
+                continue
+        rm_result = run_ssh(nodes, node, "docker", "rm", "--force", name)
+        if rm_result.returncode == 0:
+            removed_nodes.append(node)
+            continue
+        detail = (rm_result.stderr or rm_result.stdout or "").lower()
+        if "no such container" in detail:
+            continue
+        inspect_after = run_ssh(nodes, node, "docker", "inspect", name)
+        if inspect_after.returncode != 0:
+            continue
+        still_live.add(node["name"])
+        print(
+            f"WARN: {node['name']}: could not remove {name}; keeping memguard active",
+            file=sys.stderr,
+        )
+
+    # 2. Disarm startup memguards only on nodes without a live unstopped or already-restored container.
     for node in nodes["nodes"]:
+        if node["name"] in still_live or node["name"] in already_restored:
+            continue
         stop_memguard(cluster, nodes, node)
-    for node in started:
-        run_ssh(nodes, node, "docker", "rm", "--force", name)
+
+    # 3. Wait for stopped candidate memory to return before arming guards for backup restores.
+    recovery_targets = [node for node in removed_nodes if node["name"] in backups]
+    if recovery_targets:
+        try:
+            wait_for_memory_recovery(cluster, nodes, recovery_targets)
+        except RuntimeError as error:
+            print(
+                f"WARN: rollback memory recovery failed: {error}; did not restart backups",
+                file=sys.stderr,
+            )
+            return
+
+    # 4. Verify and restore backups idempotently.
     for node in deployment_order(nodes):
         backup = backups.get(node["name"])
         if not backup:
             continue
-        renamed = run_ssh(nodes, node, "docker", "rename", backup, name)
-        if renamed.returncode:
-            print(f"WARN: {node['name']}: could not restore container name", file=sys.stderr)
+        if node["name"] in still_live:
+            print(
+                f"WARN: {node['name']}: skipped restoring {backup} while {name} remains live",
+                file=sys.stderr,
+            )
             continue
+        has_backup = run_ssh(nodes, node, "docker", "inspect", backup).returncode == 0
+        if not has_backup:
+            state_res = run_ssh(
+                nodes, node, "docker", "inspect", "--format", "{{.State.Running}}", name
+            )
+            if state_res.returncode != 0:
+                print(
+                    f"WARN: {node['name']}: backup container {backup} is missing; cannot restore",
+                    file=sys.stderr,
+                )
+                continue
+            if state_res.stdout.strip() == "true":
+                if not memguard_is_active(cluster, nodes, node):
+                    try:
+                        start_memguard(cluster, nodes, node, "startup", prelaunch=True)
+                    except RuntimeError as error:
+                        print(f"WARN: {error}", file=sys.stderr)
+                continue
+        else:
+            renamed = run_ssh(nodes, node, "docker", "rename", backup, name)
+            if renamed.returncode:
+                print(f"WARN: {node['name']}: could not restore container name", file=sys.stderr)
+                continue
         try:
             start_memguard(cluster, nodes, node, "startup", prelaunch=True)
+            if not memguard_is_active(cluster, nodes, node):
+                raise RuntimeError(f"{node['name']}: pre-armed startup memguard is not active")
         except RuntimeError as error:
             print(
                 f"WARN: {error}; did not start restored container unguarded",
@@ -1069,7 +1226,11 @@ def restore_containers(
             continue
         start_result = run_ssh(nodes, node, "docker", "start", name)
         if start_result.returncode:
-            stop_memguard(cluster, nodes, node)
+            running_check = run_ssh(
+                nodes, node, "docker", "inspect", "--format", "{{.State.Running}}", name
+            )
+            if running_check.returncode != 0 or running_check.stdout.strip() != "true":
+                stop_memguard(cluster, nodes, node)
             print(f"WARN: {node['name']}: could not restart previous container", file=sys.stderr)
             continue
 
@@ -1245,7 +1406,15 @@ def command_cluster_start(args: argparse.Namespace) -> int:
     backup_suffix = f"pre-{int(time.time())}"
     backups: dict[str, str] = {}
     started: list[dict] = []
+    started_names: set[str] = set()
+    state_lock = threading.Lock()
     launch_began = time.monotonic()
+
+    def record_started(node: dict) -> None:
+        with state_lock:
+            if node["name"] not in started_names:
+                started_names.add(node["name"])
+                started.append(node)
 
     def elapsed() -> str:
         return f"+{time.monotonic() - launch_began:.1f}s"
@@ -1279,16 +1448,25 @@ def command_cluster_start(args: argparse.Namespace) -> int:
                 if renamed.returncode:
                     run_ssh(nodes, node, "docker", "start", name)
                     return None, f"{node['name']}: could not preserve {name}"
+                with state_lock:
+                    backups[node["name"]] = backup
                 return backup, None
 
             # The nodes stop their old containers concurrently (a vLLM shutdown takes
-            # several seconds per node); any failure rolls back every stopped node.
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(nodes["nodes"])) as pool:
-                outcomes = list(pool.map(replace, nodes["nodes"]))
+            # several seconds per node); collect every per-node outcome before rolling back.
             errors = []
-            for node, (backup, error) in zip(nodes["nodes"], outcomes):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(nodes["nodes"])) as pool:
+                replace_futures = [(node, pool.submit(replace, node)) for node in nodes["nodes"]]
+                concurrent.futures.wait([fut for _, fut in replace_futures])
+            for node, fut in replace_futures:
+                try:
+                    backup, error = fut.result()
+                except Exception as exc:
+                    errors.append(f"{node['name']}: replace failed ({exc})")
+                    continue
                 if backup:
-                    backups[node["name"]] = backup
+                    with state_lock:
+                        backups[node["name"]] = backup
                 if error:
                     errors.append(error)
             if errors:
@@ -1300,7 +1478,10 @@ def command_cluster_start(args: argparse.Namespace) -> int:
         if defragment_before_start(cluster):
             defragment_buddy_memory(nodes, order)
         def launch_node(node: dict) -> tuple[dict | None, str | None, str | None]:
-            start_memguard(cluster, nodes, node, "startup", prelaunch=True)
+            try:
+                start_memguard(cluster, nodes, node, "startup", prelaunch=True)
+            except Exception as exc:
+                return None, None, f"{node['name']} rank={node['rank']}: memguard failed ({elapsed()}): {exc}"
             if not memguard_is_active(cluster, nodes, node):
                 return (
                     None,
@@ -1308,13 +1489,24 @@ def command_cluster_start(args: argparse.Namespace) -> int:
                     f"{node['name']}: pre-armed startup memguard is not active; "
                     "refusing launch",
                 )
-            result = run_ssh(nodes, node, *launch_command(cluster, node, config_relative))
+            try:
+                result = run_ssh(nodes, node, *launch_command(cluster, node, config_relative))
+            except Exception as exc:
+                # Lost SSH reply or transport error after invoking docker run: treat as uncertain start.
+                record_started(node)
+                return None, None, (
+                    f"{node['name']} rank={node['rank']}: launch outcome uncertain "
+                    f"({elapsed()}): {exc}"
+                )
             if result.returncode:
+                if result.returncode == 255:
+                    record_started(node)
                 detail = result.stderr.strip() or result.stdout.strip()
                 return None, None, (
                     f"{node['name']} rank={node['rank']}: launch failed "
                     f"(exit={result.returncode} {elapsed()}): {detail}"
                 )
+            record_started(node)
             return (
                 node,
                 f"{node['name']}: launched {result.stdout.strip()} ({elapsed()})",
@@ -1324,12 +1516,19 @@ def command_cluster_start(args: argparse.Namespace) -> int:
         for batch in (order[:-1], order[-1:]):
             if not batch:
                 continue
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
-                launch_outcomes = list(pool.map(launch_node, batch))
             launch_errors = []
-            for launched_node, message, error in launch_outcomes:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                batch_futures = [(node, pool.submit(launch_node, node)) for node in batch]
+                concurrent.futures.wait([fut for _, fut in batch_futures])
+            for node, fut in batch_futures:
+                try:
+                    launched_node, message, error = fut.result()
+                except Exception as exc:
+                    record_started(node)
+                    launch_errors.append(f"{node['name']} rank={node['rank']}: launch error ({elapsed()}): {exc}")
+                    continue
                 if launched_node is not None:
-                    started.append(launched_node)
+                    record_started(launched_node)
                 if message is not None:
                     print(message, flush=True)
                 if error is not None:
@@ -1441,7 +1640,11 @@ def command_cluster_stop(args: argparse.Namespace) -> int:
             print(f"ERROR: {error}", file=sys.stderr)
             failed = True
     if not failed and defragment_before_start(cluster):
-        defragment_buddy_memory(nodes, nodes["nodes"])
+        try:
+            defragment_buddy_memory(nodes, nodes["nodes"], fail_on_inspect_error=True)
+        except RuntimeError as error:
+            print(f"ERROR: {error}", file=sys.stderr)
+            failed = True
     return int(failed)
 
 

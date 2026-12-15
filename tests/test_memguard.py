@@ -560,6 +560,101 @@ fi
         self.assertIn("cannot read MemAvailable during startup; failing closed", actions)
         self.assertIn("kill kill --signal KILL candidate", actions)
 
+    def test_logging_failure_still_kills_and_saves_evidence(self) -> None:
+        self._write_command("logger", "#!/usr/bin/env bash\nexit 1\n")
+        result = self._run(state="true", available_gib=4, wait_seconds=0, phase="steady")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("kill kill --signal KILL candidate", self.actions.read_text(encoding="utf-8"))
+        saved = list(self.evidence.glob("candidate-*"))
+        self.assertEqual(len(saved), 1)
+        self.assertTrue((saved[0] / "meminfo.txt").is_file())
+
+    def test_failed_or_stalled_docker_kill_is_bounded_and_retains_evidence(self) -> None:
+        self._write_command(
+            "docker",
+            """#!/usr/bin/env bash
+set -eu
+case "$1" in
+  inspect)
+    printf 'true 4242\n'
+    ;;
+  kill)
+    printf 'kill-attempt %s\n' "$*" >>"$FAKE_ACTIONS"
+    /bin/sleep 5
+    ;;
+  logs)
+    printf 'engine log line\n'
+    ;;
+esac
+""",
+        )
+        with mock.patch.dict(os.environ, MEMGUARD_DOCKER_TIMEOUT_SECONDS="1"):
+            result = self._run(state="true", available_gib=4, wait_seconds=0, phase="steady",
+                               container_pid=4242)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("kill-attempt kill --signal KILL candidate", self.actions.read_text(encoding="utf-8"))
+        saved = list(self.evidence.glob("candidate-*"))
+        self.assertEqual(len(saved), 1)
+        self.assertTrue((saved[0] / "kill-error.txt").is_file())
+        self.assertTrue((saved[0] / "meminfo.txt").is_file())
+
+    def test_stalled_docker_inspect_is_bounded_and_fails_closed(self) -> None:
+        self._write_command(
+            "docker",
+            """#!/usr/bin/env bash
+set -eu
+case "$1" in
+  inspect)
+    count=$(cat "$FAKE_INSPECT_COUNT" 2>/dev/null || printf '0')
+    count=$((count + 1))
+    printf '%s\n' "$count" >"$FAKE_INSPECT_COUNT"
+    if ((count == 1)); then
+      printf 'true 4242\n'
+    else
+      /bin/sleep 5
+    fi
+    ;;
+  kill)
+    printf 'kill %s\n' "$*" >>"$FAKE_ACTIONS"
+    ;;
+  logs)
+    printf ''
+    ;;
+esac
+""",
+        )
+        with mock.patch.dict(os.environ, MEMGUARD_DOCKER_TIMEOUT_SECONDS="1"):
+            result = self._run(
+                state="true", available_gib=16, wait_seconds=0, phase="steady",
+                sleep_limit=1, container_pid=4242,
+            )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("kill kill --signal KILL candidate", self.actions.read_text(encoding="utf-8"))
+
+    def test_zombie_pid_is_rejected_and_healthy_process_stays_untouched(self) -> None:
+        # Transition the cached PID's /proc/<pid>/stat from S to Z (same starttime) on sleep 1:
+        # memguard must reject the zombie identity and fall back to docker inspect (unexpected exit, no kill).
+        self._write_command(
+            "sleep",
+            """#!/usr/bin/env bash
+set -eu
+printf 'false\n' >"$FAKE_STATE"
+printf '4242 (vllm worker) Z 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 123456 0\n' >"$MEMGUARD_PROC_DIR/4242/stat"
+""",
+        )
+        result = self._run(
+            state="true", available_gib=16, wait_seconds=0, phase="steady",
+            container_pid=4242,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected exit of candidate during steady serving", result.stderr)
+        self.assertEqual(self.inspect_count.read_text(encoding="utf-8").strip(), "2")
+        self.assertNotIn("kill --signal", self.actions.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
