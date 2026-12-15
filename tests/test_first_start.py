@@ -186,7 +186,8 @@ class SiteSocketInterfaceTests(unittest.TestCase):
         self.assertEqual(spark.site_environment_problems(cluster, nodes, settings), [])
         with mock.patch.object(spark.cluster_recipe, "site_settings", return_value=settings):
             problems = spark.local_doctor(cluster, nodes, upstreams)
-        self.assertEqual(problems, [])
+        self.assertEqual(spark.split_findings(problems)[0], [])
+        self.assertFalse(any("VLLM_DS41_CED_REPLAY_WINDOW" in str(p) for p in problems))
         bad = dict(cluster, environment=dict(cluster["environment"], VLLM_DS41_CED_REPLAY_WINDOW="64"))
         with mock.patch.object(spark.cluster_recipe, "site_settings", return_value={}):
             bad_problems = spark.local_doctor(bad, nodes, upstreams)

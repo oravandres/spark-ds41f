@@ -873,21 +873,54 @@ def stop_fan_curve(nodes: dict, targets: list[dict], records: list[dict]) -> lis
 
 
 def serve_arg(cluster: dict, flag: str) -> str | None:
-    arguments = cluster["serve_args"]
-    return arguments[arguments.index(flag) + 1] if flag in arguments else None
+    arguments = cluster.get("serve_args") or []
+    return arguments[arguments.index(flag) + 1] if flag in arguments[:-1] else None
+
+
+def profile_parallelism(cluster: dict) -> tuple[int | None, int | None]:
+    """Tensor and pipeline parallel dimensions from a resolved profile's serve_args."""
+    arguments = cluster.get("serve_args")
+    if not isinstance(arguments, list):
+        return None, None
+    tp_raw = serve_arg(cluster, "--tensor-parallel-size")
+    pp_raw = serve_arg(cluster, "--pipeline-parallel-size")
+    tp = int(tp_raw) if tp_raw is not None and str(tp_raw).isdigit() else 1
+    pp = int(pp_raw) if pp_raw is not None and str(pp_raw).isdigit() else 1
+    return tp, pp
+
+
+def profile_model(cluster: dict) -> str | None:
+    """Checkpoint identifier recorded on a profile, or None when unnamed."""
+    model = cluster.get("model")
+    return model if isinstance(model, str) and model else None
+
+
+def profile_cache_state(cluster: dict) -> str | None:
+    """Deterministic prefix-cache and KV-budget fingerprint from a profile's serve_args."""
+    arguments = cluster.get("serve_args")
+    if not isinstance(arguments, list):
+        return None
+    prefix_cache = "off" if "--no-enable-prefix-caching" in arguments else "on"
+    kv_bytes = serve_arg(cluster, "--kv-cache-memory-bytes") or "auto"
+    return f"prefix={prefix_cache},kv={kv_bytes}"
 
 
 def bench_identity(cluster: dict, nodes: dict, config_name: str, config_path: Path) -> dict:
     name = cluster["container"]["name"]
     images = {}
     inspection_problems = []
+    tp, pp = profile_parallelism(cluster)
     identity = {
         "cluster_config": config_name,
         "cluster_config_sha256": sha256(config_path),
         "nodes_config": cluster.get("nodes_config", "config/nodes.json"),
         "topology": nodes,
+        "tensor_parallel_size": tp,
+        "pipeline_parallel_size": pp,
         "transport": topology.transport(cluster),
         "kernel_backend": kernel_backend.backend(cluster),
+        "model": profile_model(cluster),
+        "cache_state": profile_cache_state(cluster),
         "promoted_baseline": cluster.get("promoted_baseline"),
         "image": cluster["container"]["image"],
         "client_commit": repository_revision(),
@@ -945,24 +978,47 @@ def bench_identity(cluster: dict, nodes: dict, config_name: str, config_path: Pa
 
 
 # What a reference run must share with the run compared against it: across node
-# counts, transports or kernel families the numbers describe different systems.
-BENCH_SHAPE = ("nodes", "transport", "kernel_backend")
+# counts, TP/PP parallelism, transports, kernel families, checkpoints, or cache
+# configuration the numbers describe different systems or workloads.
+BENCH_SHAPE = (
+    "nodes",
+    "tensor_parallel_size",
+    "pipeline_parallel_size",
+    "transport",
+    "kernel_backend",
+    "model",
+    "cache_state",
+)
+BENCH_WORKLOAD = ("seed", "prompts_sha256")
 
 
 def bench_shape(identity: dict) -> dict:
-    """The node count, transport and kernel family a report's identity records.
-    None marks a field it does not record."""
+    """The node count, TP/PP dimensions, transport, kernel family, checkpoint and cache state
+    a report's identity records. None marks a field it does not record."""
     nodes = (identity.get("topology") or {}).get("nodes")
     return {
         "nodes": len(nodes) if nodes else None,
+        "tensor_parallel_size": identity.get("tensor_parallel_size"),
+        "pipeline_parallel_size": identity.get("pipeline_parallel_size"),
         "transport": identity.get("transport"),
         "kernel_backend": identity.get("kernel_backend"),
+        "model": identity.get("model"),
+        "cache_state": identity.get("cache_state"),
     }
 
 
 def profile_shape(cluster: dict, nodes: dict) -> dict:
+    tp, pp = profile_parallelism(cluster)
     return bench_shape(
-        {"topology": nodes, "transport": topology.transport(cluster), "kernel_backend": kernel_backend.backend(cluster)}
+        {
+            "topology": nodes,
+            "tensor_parallel_size": tp,
+            "pipeline_parallel_size": pp,
+            "transport": topology.transport(cluster),
+            "kernel_backend": kernel_backend.backend(cluster),
+            "model": profile_model(cluster),
+            "cache_state": profile_cache_state(cluster),
+        }
     )
 
 
@@ -970,6 +1026,21 @@ def shape_differences(run: dict, reference: dict) -> tuple[list[str], list[str]]
     """The fields whose recorded values differ, and those either side does not record."""
     unrecorded = [key for key in BENCH_SHAPE if run[key] is None or reference[key] is None]
     return [key for key in BENCH_SHAPE if key not in unrecorded and run[key] != reference[key]], unrecorded
+
+
+def workload_differences(run_workload: dict | None, ref_workload: dict | None) -> tuple[list[str], list[str]]:
+    """Workload parameters (seed, prompts_sha256) that differ or are unrecorded across two reports."""
+    if not isinstance(run_workload, dict) or not isinstance(ref_workload, dict):
+        return [], []
+    unrecorded = [
+        key for key in BENCH_WORKLOAD
+        if run_workload.get(key) is None or ref_workload.get(key) is None
+    ]
+    differing = [
+        key for key in BENCH_WORKLOAD
+        if key not in unrecorded and run_workload.get(key) != ref_workload.get(key)
+    ]
+    return differing, unrecorded
 
 
 def shape_text(shape: dict, keys: list[str]) -> str:
@@ -1117,6 +1188,8 @@ def suite_reference(args: argparse.Namespace, cluster: dict, nodes: dict, defini
         mismatch = f"reference {shown} was measured with {shape_text(ref, differing)}; this run has {shape_text(run, differing)}"
         if args.compare is None:
             return None, mismatch + "; name the profile's own run in benchmark_reference, or pass --compare"
+        if "model" in differing:
+            mismatch += "; different checkpoints: descriptive comparison only"
         print(f"WARN: {mismatch}")
     return path, None
 
@@ -1324,7 +1397,26 @@ def command_bench(args: argparse.Namespace) -> int:
                     "run in benchmark_reference, or pass --compare PATH (or --compare none) explicitly"
                 )
                 return 1
+            if "model" in differing:
+                mismatch += "; different checkpoints: descriptive comparison only"
             print(f"WARN: {mismatch}")
+        if report:
+            wl_diff, wl_unrec = workload_differences(report.get("workload"), reference.get("workload"))
+            if wl_unrec:
+                print(f"WARN: cannot compare workload {', '.join(wl_unrec)} with reference {shown}: not recorded")
+            if wl_diff:
+                wl_msg = (
+                    f"reference {shown} used workload {shape_text(reference['workload'], wl_diff)}; "
+                    f"this run used {shape_text(report['workload'], wl_diff)}"
+                )
+                if args.compare is None:
+                    print(f"ERROR: {wl_msg}")
+                    print(
+                        "refusing to compare with a default reference of another workload; "
+                        "pass --compare PATH (or --compare none) explicitly"
+                    )
+                    return 1
+                print(f"WARN: {wl_msg}")
 
     if report:
         lines, regressions = bench_rows(report, reference, args.tolerance)

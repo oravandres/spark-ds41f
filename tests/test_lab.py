@@ -1539,6 +1539,136 @@ class ImageAndBenchTest(unittest.TestCase):
         self.assertEqual(steps[1]["config"], "experiments/x/arm.json")
         self.assertEqual(steps[1]["copies"], [["dgx4", "10.14.1.1"]])
 
+    def test_run_image_enforces_all_expected_labels_on_reuse_and_distribution(self):
+        import subprocess
+
+        expected = {
+            "local.spark-ds41f.vllm.tree": "aaaa1111aaaa1111",
+            "local.spark-ds41f.nccl.tree": "bbbb2222bbbb2222",
+            "local.spark-ds41f.tilelang.tree": "cccc3333cccc3333",
+            "local.spark-ds41f.sparknet.tree": "dddd4444dddd4444",
+            "local.spark-ds41f.spark_ds41.tree": "eeee5555eeee5555",
+        }
+        cluster = {
+            "deployment": {"path": "/repo"},
+            "host": {"home": "/h"},
+            "container": {"name": "c", "image": "spark-ds41f:cand", "expected_labels": dict(expected)},
+        }
+        nodes = {"ssh_user": "u", "nodes": [
+            {"name": "dgx1", "head": True, "rank": 0, "management_ip": "1"},
+            {"name": "dgx2", "head": False, "rank": 1, "management_ip": "2"},
+        ]}
+        upstreams = {"sources": {"spark_ds41": {"expected_tree": expected["local.spark-ds41f.spark_ds41.tree"]}}}
+
+        def run_case(node_state: dict[str, dict], *, rm_fail: str | None = None,
+                     build_labels: dict | None = None, copy_keeps_stale: bool = False):
+            events: list[tuple[str, str]] = []
+            state = {name: dict(info) for name, info in node_state.items()}
+
+            def fake_ssh(_nodes, node, *argv):
+                name = node["name"]
+                if argv[:3] == ("docker", "image", "inspect"):
+                    info = state.get(name)
+                    if not info:
+                        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="No such image")
+                    fmt = argv[-1]
+                    if fmt == "{{.Id}}":
+                        return subprocess.CompletedProcess(argv, 0, stdout=info["id"] + "\n", stderr="")
+                    if fmt == "{{json .RootFS.Layers}}":
+                        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(info["layers"]) + "\n", stderr="")
+                    if fmt == "{{json .Config.Labels}}":
+                        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(info["labels"]) + "\n", stderr="")
+                if argv[:3] == ("docker", "image", "rm"):
+                    events.append(("rm", name))
+                    if name == rm_fail:
+                        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="in use")
+                    state.pop(name, None)
+                    return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+                if argv[:2] == ("bash", "-lc"):
+                    events.append(("build", name))
+                    state[name] = {
+                        "id": "sha256:newid",
+                        "layers": ["sha256:l1", "sha256:l2"],
+                        "labels": dict(expected if build_labels is None else build_labels),
+                    }
+                    return subprocess.CompletedProcess(argv, 0, stdout="built\n", stderr="")
+                if argv[:3] == ("bash", "-o", "pipefail"):
+                    events.append(("copy", name))
+                    if copy_keeps_stale:
+                        state["dgx2"] = {
+                            "id": state[name]["id"],
+                            "layers": list(state[name]["layers"]),
+                            "labels": {**expected, "local.spark-ds41f.spark_ds41.tree": "9999wrong9999"},
+                        }
+                    else:
+                        state["dgx2"] = dict(state[name])
+                    return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            with tempfile.TemporaryDirectory() as td:
+                step = {
+                    "config": "experiments/x/arm.json",
+                    "node": "dgx1",
+                    "out": td,
+                    "copies": [["dgx1", "10.0.0.2"]],
+                }
+                with mock.patch.object(lab.spark, "configuration", return_value=(cluster, nodes, upstreams)), \
+                        mock.patch.object(lab.spark, "run_ssh", side_effect=fake_ssh), \
+                        mock.patch.object(lab, "log"), \
+                        mock.patch.object(lab, "ROOT", Path("/")):
+                    result = lab.run_image(step)
+            return result, events
+
+        # 1. Exact match on all ranks: builder reuses without rebuilding.
+        exact = {"id": "sha256:ok", "layers": ["sha256:l1"], "labels": dict(expected)}
+        res, ev = run_case({"dgx1": exact, "dgx2": exact})
+        self.assertIsNone(res)
+        self.assertNotIn(("build", "dgx1"), ev)
+        self.assertNotIn(("rm", "dgx1"), ev)
+
+        # 2. Only spark_ds41.tree changed (vllm.tree identical): stale tag MUST be removed and rebuilt.
+        stale_pkg = {
+            "id": "sha256:stale",
+            "layers": ["sha256:old"],
+            "labels": {**expected, "local.spark-ds41f.spark_ds41.tree": "0000stale0000"},
+        }
+        res, ev = run_case({"dgx1": stale_pkg, "dgx2": stale_pkg})
+        self.assertIsNone(res)
+        self.assertIn(("rm", "dgx1"), ev)
+        self.assertIn(("rm", "dgx2"), ev)
+        self.assertIn(("build", "dgx1"), ev)
+
+        # 2b. If stale spark_ds41 tag cannot be removed, run_image fails naming spark_ds41.tree.
+        res_rm_fail, _ = run_case({"dgx1": stale_pkg, "dgx2": exact}, rm_fail="dgx1")
+        self.assertIsNotNone(res_rm_fail)
+        self.assertIn("spark_ds41.tree", res_rm_fail)
+
+        # 3. Missing label (spark_ds41.tree absent, vllm.tree matches): MUST NOT reuse!
+        missing_lbl = {
+            "id": "sha256:nolbl",
+            "layers": ["sha256:old"],
+            "labels": {k: v for k, v in expected.items() if k != "local.spark-ds41f.spark_ds41.tree"},
+        }
+        res_miss, ev_miss = run_case({"dgx1": missing_lbl, "dgx2": exact})
+        self.assertIsNone(res_miss)
+        self.assertIn(("rm", "dgx1"), ev_miss)
+        self.assertIn(("build", "dgx1"), ev_miss)
+
+        # 4. Mismatched rank after distribution (dgx2 ends up with wrong spark_ds41.tree): MUST fail!
+        bad_rank = {
+            "id": "sha256:ok",
+            "layers": ["sha256:l1", "sha256:l2"],
+            "labels": {**expected, "local.spark-ds41f.spark_ds41.tree": "9999wrong9999"},
+        }
+        res_rank, _ = run_case(
+            {"dgx1": {"id": "sha256:ok", "layers": ["sha256:l1", "sha256:l2"], "labels": dict(expected)}, "dgx2": bad_rank},
+            rm_fail=None,
+            copy_keeps_stale=True,
+        )
+        # dgx2 stale image gets removed before copy; simulate copy failing to update dgx2 cleanly
+        # by testing post-copy verification when dgx2 has mismatched labels despite matching layers.
+        self.assertIsNotNone(res_rank)
+
     def test_bench_args_replace_the_screen_bench(self):
         steps = lab.plan({"experiment": "experiments/x", "run": "r", "jobs": [
             {"kind": "measure", "extras": [], "bench_args": ["--suites", "quality,decode", "--concurrency", "1,16"],

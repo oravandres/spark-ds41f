@@ -143,11 +143,11 @@ class ReferenceShapeTest(unittest.TestCase):
                     relative.stem,
                 )
                 identity = spark.reference_identity(reference)
-                self.assertEqual(
-                    spark.shape_differences(spark.profile_shape(cluster, nodes), spark.bench_shape(identity)),
-                    ([], []),
+                differing, _unrecorded = spark.shape_differences(
+                    spark.profile_shape(cluster, nodes), spark.bench_shape(identity)
                 )
-                self.assertEqual(spark.benchmark_reference_problems(cluster, nodes), [])
+                self.assertEqual(differing, [])
+                self.assertEqual(spark.split_findings(spark.benchmark_reference_problems(cluster, nodes))[0], [])
         # All promoted shapes name a benchmark_reference (including the 4 KiB-page triangle).
         self.assertIn("benchmark_reference", recipe["shapes"]["tp3-triangle"])
         self.assertIn("benchmark_reference", recipe["shapes"]["tp4-ring"])
@@ -165,7 +165,7 @@ class ReferenceShapeTest(unittest.TestCase):
                                     "--compare", self.TP4_BENCH)
         self.assertEqual(status, 0)
         self.assertIn(f"reference: {ROOT / self.TP4_BENCH}", output)
-        self.assertNotIn("WARN", output)
+        self.assertIn("not recorded", output)
         self.assertNotIn("ERROR", output)
         cluster["benchmark_reference"] = "manifests/benchmarks/missing.json"
         with self.assertRaisesRegex(SystemExit, "benchmark_reference does not exist: manifests/benchmarks/missing.json"):
@@ -177,8 +177,16 @@ class ReferenceShapeTest(unittest.TestCase):
         definition = spark.sonar.load_suite(suite_name)
         run = Path(self.tmp.name) / name
         run.mkdir(exist_ok=True)
-        identity = {"topology": nodes, "transport": spark.topology.transport(cluster),
-                    "kernel_backend": spark.kernel_backend.backend(cluster)}
+        tp, pp = spark.profile_parallelism(cluster)
+        identity = {
+            "topology": nodes,
+            "tensor_parallel_size": tp,
+            "pipeline_parallel_size": pp,
+            "transport": spark.topology.transport(cluster),
+            "kernel_backend": spark.kernel_backend.backend(cluster),
+            "model": spark.profile_model(cluster),
+            "cache_state": spark.profile_cache_state(cluster),
+        }
         (run / "suite.json").write_text(json.dumps({"suite": definition, "suite_sha256": suite.digest(definition),
                                                     "steps": [], "metadata": {"identity": identity}}))
         return run
@@ -196,8 +204,18 @@ class ReferenceShapeTest(unittest.TestCase):
         status, output = self.bench(self.TP4_RECIPE, cluster, nodes, "--suite", "release")
         self.assertEqual(status, spark.SUITE_REFUSED)
         self.assertIn("a changed suite is a new suite", output)
-        self.assertEqual(spark.bench_shape(spark.reference_identity(ROOT / self.TP4_REFERENCE)),
-                         {"nodes": 4, "transport": "oneshot-ring4", "kernel_backend": "tilelang"})
+        self.assertEqual(
+            spark.bench_shape(spark.reference_identity(ROOT / self.TP4_REFERENCE)),
+            {
+                "nodes": 4,
+                "tensor_parallel_size": None,
+                "pipeline_parallel_size": None,
+                "transport": "oneshot-ring4",
+                "kernel_backend": "tilelang",
+                "model": None,
+                "cache_state": None,
+            },
+        )
 
     def test_suite_reference_shape(self) -> None:
         cluster, nodes = self.profile("config/cluster.json", "tp4-ring")
@@ -309,41 +327,64 @@ class ReferenceShapeTest(unittest.TestCase):
         r5p = spark.read_json("manifests/benchmarks/2026-10-05-karmic-kraken-r5p.json")["identity"]
         self.assertEqual(
             spark.shape_differences(spark.profile_shape(cluster, nodes), spark.bench_shape(r5p)),
-            (["transport", "kernel_backend"], []),
+            (["transport", "kernel_backend"], ["tensor_parallel_size", "pipeline_parallel_size", "model", "cache_state"]),
         )
         # Reports before r5p record neither the node map nor the transport, and
-        # those before r6 omit kernel_backend.
-        self.assertEqual(spark.bench_shape({}), {"nodes": None, "transport": None, "kernel_backend": None})
+        # older reports omit kernel_backend, TP/PP dimensions, model and cache_state.
+        self.assertEqual(
+            spark.bench_shape({}),
+            {
+                "nodes": None,
+                "tensor_parallel_size": None,
+                "pipeline_parallel_size": None,
+                "transport": None,
+                "kernel_backend": None,
+                "model": None,
+                "cache_state": None,
+            },
+        )
         name = "experiments/2026-10-05-tilelang-r6/r5p/cluster-64k.json"
         older, nodes = self.profile(name)
         older["promoted_baseline"] = "2026-10-02-karmic-kraken-r5o-64k"
         status, output = self.bench(name, older, nodes, "--report", self.report(older, nodes))
         self.assertEqual(status, 0)
         self.assertIn(
-            f"WARN: cannot compare nodes, transport, kernel_backend with reference {self.OLD_REFERENCE}: not recorded\n",
+            f"WARN: cannot compare {', '.join(spark.BENCH_SHAPE)} with reference {self.OLD_REFERENCE}: not recorded\n",
             output,
         )
         self.assertNotIn("ERROR", output)
 
     def test_doctor_checks_a_named_reference(self) -> None:
         cluster, nodes = self.profile("config/cluster.json", "tp4-ring")
-        self.assertEqual(spark.benchmark_reference_problems(cluster, nodes), [])
+        errors, warnings = spark.split_findings(spark.benchmark_reference_problems(cluster, nodes))
+        self.assertEqual(errors, [])
+        self.assertTrue(any("does not record tensor_parallel_size, pipeline_parallel_size, model, cache_state" in w for w in warnings))
         cluster["benchmark_reference"] = self.TP3_REFERENCE
+        tp3_errors, tp3_warnings = spark.split_findings(spark.benchmark_reference_problems(cluster, nodes))
         self.assertEqual(
-            spark.benchmark_reference_problems(cluster, nodes),
+            tp3_errors,
             [f"benchmark_reference {self.TP3_REFERENCE} {self.TP4_MISMATCH.format('profile')}"],
         )
+        self.assertTrue(tp3_warnings)
         cluster["benchmark_reference"] = self.OLD_REFERENCE
         problems = spark.benchmark_reference_problems(cluster, nodes)
         self.assertEqual(spark.split_findings(problems), (
             [],
-            [f"benchmark_reference {self.OLD_REFERENCE} does not record nodes, transport, kernel_backend; "
+            [f"benchmark_reference {self.OLD_REFERENCE} does not record {', '.join(spark.BENCH_SHAPE)}; "
              "bench cannot check them"],
         ))
         with mock.patch.object(
             spark,
             "reference_identity",
-            return_value={"topology": nodes, "transport": "oneshot-ring4", "kernel_backend": "triton"},
+            return_value={
+                "topology": nodes,
+                "tensor_parallel_size": 4,
+                "pipeline_parallel_size": 1,
+                "transport": "oneshot-ring4",
+                "kernel_backend": "triton",
+                "model": spark.profile_model(cluster),
+                "cache_state": spark.profile_cache_state(cluster),
+            },
         ):
             mismatch = spark.benchmark_reference_problems(cluster, nodes)
         self.assertEqual(spark.split_findings(mismatch), (
@@ -365,6 +406,93 @@ class ReferenceShapeTest(unittest.TestCase):
                 )
         del cluster["benchmark_reference"]
         self.assertEqual(spark.benchmark_reference_problems(cluster, nodes), [])
+
+    def test_tp4_and_pp2_tp2_on_four_nodes_never_pool(self) -> None:
+        tp4, nodes4 = self.profile("config/cluster.json", "tp4-switched")
+        pp2, pp2_nodes = self.profile("config/cluster.json", "pp2-tp2-switched")
+        tp4_shape = spark.profile_shape(tp4, nodes4)
+        pp2_shape = spark.profile_shape(pp2, pp2_nodes)
+        differing, unrecorded = spark.shape_differences(tp4_shape, pp2_shape)
+        self.assertEqual(unrecorded, [])
+        self.assertIn("tensor_parallel_size", differing)
+        self.assertIn("pipeline_parallel_size", differing)
+
+        # Suite comparison: default reference of PP2/TP2 on 4 switched nodes must be refused for TP4.
+        suite = spark.sonar.module("suite")
+        definition = spark.sonar.load_suite("release")
+        pp2_suite = Path(self.tmp.name) / "pp2-suite"
+        pp2_suite.mkdir(exist_ok=True)
+        pp2_ident = {
+            "topology": pp2_nodes,
+            "tensor_parallel_size": 2,
+            "pipeline_parallel_size": 2,
+            "transport": spark.topology.transport(pp2),
+            "kernel_backend": spark.kernel_backend.backend(pp2),
+            "model": pp2.get("model"),
+            "cache_state": spark.profile_cache_state(pp2),
+        }
+        (pp2_suite / "suite.json").write_text(json.dumps({
+            "suite": definition,
+            "suite_sha256": suite.digest(definition),
+            "steps": [],
+            "metadata": {"identity": pp2_ident},
+        }))
+        args = spark.parser().parse_args(["bench", "--suite", "release"])
+        with mock.patch.object(spark, "benchmark_reference", return_value=(pp2_suite, True)):
+            path, refusal = spark.suite_reference(args, tp4, nodes4, definition, suite.digest(definition))
+        self.assertIsNone(path)
+        self.assertIn("tensor_parallel_size 2", refusal)
+        self.assertIn("pipeline_parallel_size 2", refusal)
+
+    def test_different_checkpoints_and_seeds_stay_descriptive_and_exact_match_reproduces(self) -> None:
+        cluster, nodes = self.profile("config/cluster.json", "tp4-ring")
+        shape = spark.profile_shape(cluster, nodes)
+        ref_path = Path(self.tmp.name) / "ref.json"
+        run_path = Path(self.tmp.name) / "run.json"
+        base_ident = {
+            "topology": nodes,
+            "tensor_parallel_size": shape["tensor_parallel_size"],
+            "pipeline_parallel_size": shape["pipeline_parallel_size"],
+            "transport": shape["transport"],
+            "kernel_backend": shape["kernel_backend"],
+            "model": shape["model"],
+            "cache_state": shape["cache_state"],
+        }
+        base_workload = {"seed": 42, "prompts_sha256": "abc123"}
+
+        # 1. Exact match reproduces comparison with zero warnings and zero errors.
+        ref_path.write_text(json.dumps({"identity": base_ident, "workload": base_workload, "suites": {}}))
+        run_path.write_text(json.dumps({"identity": base_ident, "workload": base_workload, "suites": {}}))
+        status, output = self.bench("config/cluster.json", cluster, nodes, "--report", str(run_path), "--compare", str(ref_path))
+        self.assertEqual(status, 0)
+        self.assertNotIn("WARN", output)
+        self.assertNotIn("ERROR", output)
+
+        # 2. Different checkpoint: default reference refused; explicit --compare warns as descriptive only.
+        other_model_ident = {**base_ident, "model": "v41-flash-1017"}
+        ref_path.write_text(json.dumps({"identity": other_model_ident, "workload": base_workload, "suites": {}}))
+        with mock.patch.object(spark, "benchmark_reference", return_value=(ref_path, True)):
+            status_refused, out_refused = self.bench("config/cluster.json", cluster, nodes, "--report", str(run_path))
+        self.assertEqual(status_refused, 1)
+        self.assertIn("ERROR:", out_refused)
+        self.assertIn("model v41-flash-1017", out_refused)
+        status_desc, out_desc = self.bench("config/cluster.json", cluster, nodes, "--report", str(run_path), "--compare", str(ref_path))
+        self.assertEqual(status_desc, 0)
+        self.assertIn("WARN:", out_desc)
+        self.assertIn("descriptive", out_desc.lower())
+
+        # 3. Different seed in workload: default reference refused; explicit --compare warns.
+        diff_seed_workload = {"seed": 99, "prompts_sha256": "abc123"}
+        ref_path.write_text(json.dumps({"identity": base_ident, "workload": diff_seed_workload, "suites": {}}))
+        with mock.patch.object(spark, "benchmark_reference", return_value=(ref_path, True)):
+            status_seed_refused, out_seed_refused = self.bench("config/cluster.json", cluster, nodes, "--report", str(run_path))
+        self.assertEqual(status_seed_refused, 1)
+        self.assertIn("ERROR:", out_seed_refused)
+        self.assertIn("seed", out_seed_refused)
+        status_seed, out_seed = self.bench("config/cluster.json", cluster, nodes, "--report", str(run_path), "--compare", str(ref_path))
+        self.assertEqual(status_seed, 0)
+        self.assertIn("WARN:", out_seed)
+        self.assertIn("seed", out_seed)
 
     def test_take_fan_control_retries_transient_floor_failure(self) -> None:
         nodes = {"nodes": [{"name": "dgx3"}]}

@@ -2090,9 +2090,45 @@ def run_fabric(step: dict) -> list[dict]:
         return list(pool.map(one, nodes["nodes"]))
 
 
+def expected_image_labels(cluster: dict, upstreams: dict | None = None) -> dict[str, str]:
+    """Every image label required by the profile and its upstreams lock."""
+    expected = dict(cluster.get("container", {}).get("expected_labels") or {})
+    if isinstance(upstreams, dict) and isinstance(upstreams.get("sources"), dict):
+        has_legacy = any(k.startswith(spark.source_labels.LEGACY_PREFIX) for k in expected)
+        has_current = any(k.startswith(spark.source_labels.PREFIX) for k in expected)
+        prefix = (
+            spark.source_labels.LEGACY_PREFIX
+            if has_legacy and not has_current
+            else spark.source_labels.PREFIX
+        )
+        for name, record in upstreams["sources"].items():
+            if not isinstance(record, dict):
+                continue
+            tree = record.get("expected_tree")
+            if isinstance(tree, str) and tree:
+                field = f"{name}.tree"
+                if spark.source_labels.get(expected, field) is None:
+                    expected[prefix + field] = tree
+    return expected
+
+
+def image_label_mismatches(labels: dict | None, expected: dict[str, str]) -> list[str]:
+    """Return human-readable label mismatches or omissions against ``expected``."""
+    if labels is None:
+        return ["image absent"]
+    problems: list[str] = []
+    for key, wanted in sorted(expected.items()):
+        actual = labels.get(key)
+        if actual is None:
+            problems.append(f"{key} missing (expected {wanted[:12]})")
+        elif actual != wanted:
+            problems.append(f"{key}={str(actual)[:12]} (expected {wanted[:12]})")
+    return problems
+
+
 def run_image(step: dict) -> str | None:
     """Build and distribute an image step's image; None on success, else the failure."""
-    cluster, nodes, _ = spark.configuration(argparse.Namespace(cluster_config=step["config"]))
+    cluster, nodes, upstreams = spark.configuration(argparse.Namespace(cluster_config=step["config"]))
     image = cluster["container"]["image"]
     repo = spark.repository_path(cluster)
     out = ROOT / step["out"]
@@ -2111,25 +2147,31 @@ def run_image(step: dict) -> str | None:
                                 "{{json .RootFS.Layers}}")
         return process.stdout.strip() if process.returncode == 0 else ""
 
-    def tree(node: dict) -> str:
+    def node_labels(node: dict) -> dict | None:
         process = spark.run_ssh(nodes, node, "docker", "image", "inspect", image, "--format",
                                 "{{json .Config.Labels}}")
         if process.returncode:
-            return ""
-        return spark.source_labels.get(json.loads(process.stdout or "null") or {}, "vllm.tree") or ""
+            return None
+        parsed = json.loads(process.stdout or "null")
+        return parsed if isinstance(parsed, dict) else {}
 
-    # A tag whose vLLM tree differs from the recipe's is a stale build of the same name:
-    # remove it everywhere (docker refuses while a container uses it) and build again.
-    expected = spark.source_labels.get(cluster["container"].get("expected_labels", {}), "vllm.tree")
+    # A tag whose labels differ from or omit any expected input (including spark_ds41.tree)
+    # is a stale build of the same name: remove it everywhere and build again.
+    expected = expected_image_labels(cluster, upstreams)
     for node in nodes["nodes"]:
-        found = tree(node)
-        if found and expected and found != expected:
+        labels = node_labels(node)
+        if labels is None:
+            continue
+        mismatches = image_label_mismatches(labels, expected)
+        if mismatches:
+            summary = "; ".join(mismatches)
             process = spark.run_ssh(nodes, node, "docker", "image", "rm", image)
             if process.returncode:
-                return f"stale {image} on {node['name']} (tree {found[:12]}) could not be removed"
-            log(f"removed stale {image} from {node['name']} (tree {found[:12]}, recipe {expected[:12]})")
+                return f"stale {image} on {node['name']} ({summary}) could not be removed"
+            log(f"removed stale {image} from {node['name']} ({summary})")
     builder = spark.node_by_name(nodes, step["node"])
-    if image_id(builder):
+    builder_labels = node_labels(builder)
+    if image_id(builder) and not image_label_mismatches(builder_labels, expected):
         log(f"image {image} already on {builder['name']}; not rebuilt")
     else:
         config = shlex.quote(step["config"])
@@ -2139,6 +2181,9 @@ def run_image(step: dict) -> str | None:
         (out / f"image-build-{builder['name']}.txt").write_text(process.stdout + process.stderr)
         if process.returncode or not image_id(builder):
             return f"build of {image} on {builder['name']} failed (exit {process.returncode})"
+        built_mismatches = image_label_mismatches(node_labels(builder), expected)
+        if built_mismatches:
+            return f"built {image} on {builder['name']} failed identity check: {'; '.join(built_mismatches)}"
         log(f"image {image} built on {builder['name']}")
     for source, target in step["copies"]:
         node = spark.node_by_name(nodes, source)
@@ -2153,6 +2198,10 @@ def run_image(step: dict) -> str | None:
     if len(set(layers.values())) != 1 or not all(layers.values()):
         differing = {name: value[:80] for name, value in layers.items()}
         return f"{image} differs between nodes (layers): {differing}"
+    for node in nodes["nodes"]:
+        rank_mismatches = image_label_mismatches(node_labels(node), expected)
+        if rank_mismatches:
+            return f"{image} on {node['name']} failed identity check after distribution: {'; '.join(rank_mismatches)}"
     ids = {node["name"]: image_id(node)[:19] for node in nodes["nodes"]}
     log(f"image {image}: the same {len(json.loads(next(iter(layers.values()))))} layers on every node "
         f"(IDs {', '.join(sorted(set(ids.values())))})")
