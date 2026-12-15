@@ -24,6 +24,7 @@ import contextlib
 import os
 import queue
 import time
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -100,12 +101,52 @@ class IdleBurstCoalescer:
     ) -> None:
         self._max_wait_s_override = max_wait_s
         self._quiet_s_override = quiet_s
+        self._epoch: int = 0
         self._pending_submits: int = 0
+        self._current_tasks: weakref.WeakKeyDictionary[asyncio.Task[Any], int] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._stale_tasks: weakref.WeakKeyDictionary[asyncio.Task[Any], int] = (
+            weakref.WeakKeyDictionary()
+        )
         self._buf: list[tuple[Any, asyncio.Future[Any]]] = []
         self._burst_deadline: float | None = None
         self._flush_handle: asyncio.TimerHandle | None = None
         self._send_cb: Callable[[Any], Any] | None = None
         self._post_flush_cb: Callable[[], None] | None = None
+
+    @staticmethod
+    def _current_task() -> asyncio.Task[Any] | None:
+        try:
+            return asyncio.current_task()
+        except RuntimeError:
+            return None
+
+    def _record_render(self) -> None:
+        self._pending_submits += 1
+        task = self._current_task()
+        if task is not None:
+            self._current_tasks[task] = self._current_tasks.get(task, 0) + 1
+
+    def _consume_render(self) -> bool:
+        """Consume a render registration; return False if it belonged to a flushed epoch."""
+        task = self._current_task()
+        if task is not None:
+            active = self._current_tasks.get(task, 0)
+            if active > 0:
+                if active == 1:
+                    self._current_tasks.pop(task, None)
+                else:
+                    self._current_tasks[task] = active - 1
+                return True
+            stale = self._stale_tasks.get(task, 0)
+            if stale > 0:
+                if stale == 1:
+                    self._stale_tasks.pop(task, None)
+                else:
+                    self._stale_tasks[task] = stale - 1
+                return False
+        return True
 
     def max_wait_s(self) -> float:
         if self._max_wait_s_override is not None:
@@ -130,14 +171,16 @@ class IdleBurstCoalescer:
             if rem_deadline <= 0.0:
                 self.flush()
                 return False
-            self._pending_submits += 1
+            self._record_render()
             self._schedule_flush(rem_deadline)
             return True
-        self._pending_submits += 1
+        self._record_render()
         return True
 
     def end_render(self, *, will_submit: bool = True) -> None:
         if will_submit:
+            return
+        if not self._consume_render():
             return
         if self._pending_submits > 0:
             self._pending_submits -= 1
@@ -170,6 +213,11 @@ class IdleBurstCoalescer:
             self._flush_handle.cancel()
             self._flush_handle = None
         self._burst_deadline = None
+        if self._pending_submits > 0 and self._current_tasks:
+            for task, count in list(self._current_tasks.items()):
+                self._stale_tasks[task] = self._stale_tasks.get(task, 0) + count
+        self._current_tasks.clear()
+        self._epoch += 1
         self._pending_submits = 0
         if not self._buf:
             return
@@ -207,7 +255,11 @@ class IdleBurstCoalescer:
         """
         max_wait = self.max_wait_s()
         if max_wait <= 0.0 and not self._buf:
+            self._consume_render()
             self._pending_submits = 0
+            self._current_tasks.clear()
+            return False
+        if not self._consume_render():
             return False
         was_tracked = self._pending_submits > 0
         if not was_tracked and not self._buf:

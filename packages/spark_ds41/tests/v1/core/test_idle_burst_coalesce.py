@@ -385,3 +385,230 @@ def test_stamped_expected_burst_size_exits_drain_without_trailing_sleep(monkeypa
     )
     assert seen == ["b1", "b2"]
     assert (time.monotonic() - t0) < 0.002
+
+
+def test_late_end_render_from_flushed_burst_does_not_flush_next_burst():
+    """A slow render from an already-flushed burst calling end_render(will_submit=False)
+    must not decrement the next burst's pending counter or flush it prematurely."""
+    flushes: list[list[str]] = []
+
+    async def run():
+        coalescer = IdleBurstCoalescer(max_wait_s=0.015, quiet_s=0.0)
+        current_batch: list[str] = []
+
+        def send_cb(req):
+            current_batch.append(req.name)
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_result(None)
+            return fut
+
+        def post_flush_cb():
+            flushes.append(list(current_batch))
+            current_batch.clear()
+
+        burst1_slow_started = asyncio.Event()
+        burst1_flushed = asyncio.Event()
+        burst2_second_started = asyncio.Event()
+        burst2_b1_buffered = asyncio.Event()
+        slow_ended = asyncio.Event()
+
+        async def burst1_fast():
+            await burst1_slow_started.wait()
+            assert coalescer.begin_render() is True
+            req = SimpleNamespace(name="b1_fast")
+            handled = await coalescer.submit(req, send_cb, post_flush_cb)
+            assert handled is True
+            burst1_flushed.set()
+
+        async def burst1_slow_fails():
+            assert coalescer.begin_render() is True
+            burst1_slow_started.set()
+            await burst2_b1_buffered.wait()
+            # Late failure from Burst 1 arrives while Burst 2 is waiting on b2_second.
+            coalescer.end_render(will_submit=False)
+            slow_ended.set()
+
+        async def burst2_first():
+            await burst1_flushed.wait()
+            await burst2_second_started.wait()
+            assert coalescer.begin_render() is True
+            # Signal after one loop turn so submit() has already buffered b2_first.
+            asyncio.get_running_loop().call_soon(burst2_b1_buffered.set)
+            req = SimpleNamespace(name="b2_first")
+            handled = await coalescer.submit(req, send_cb, post_flush_cb)
+            assert handled is True
+
+        async def burst2_second():
+            await burst1_flushed.wait()
+            assert coalescer.begin_render() is True
+            burst2_second_started.set()
+            await slow_ended.wait()
+            # Yield to the event loop; Burst 2 must still be open before b2_second submits.
+            await asyncio.sleep(0.002)
+            assert flushes == [["b1_fast"]], f"Burst 2 flushed prematurely: {flushes}"
+            req = SimpleNamespace(name="b2_second")
+            handled = await coalescer.submit(req, send_cb, post_flush_cb)
+            assert handled is True
+
+        await asyncio.gather(
+            burst1_fast(),
+            burst1_slow_fails(),
+            burst2_first(),
+            burst2_second(),
+        )
+        assert flushes == [["b1_fast"], ["b2_first", "b2_second"]]
+
+    asyncio.run(run())
+
+
+def test_late_submit_from_flushed_burst_does_not_corrupt_next_burst():
+    """A slow render from an already-flushed burst reaching submit() during Burst 2
+    must bypass directly without decrementing Burst 2's pending counter."""
+    flushes: list[list[str]] = []
+    direct: list[str] = []
+
+    async def run():
+        coalescer = IdleBurstCoalescer(max_wait_s=0.020, quiet_s=0.0)
+        current_batch: list[str] = []
+
+        def send_cb(req):
+            current_batch.append(req.name)
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_result(None)
+            return fut
+
+        def post_flush_cb():
+            flushes.append(list(current_batch))
+            current_batch.clear()
+
+        burst1_slow_started = asyncio.Event()
+        burst1_flushed = asyncio.Event()
+        burst2_second_started = asyncio.Event()
+        burst2_b1_buffered = asyncio.Event()
+        slow_submitted = asyncio.Event()
+
+        async def burst1_fast():
+            await burst1_slow_started.wait()
+            assert coalescer.begin_render() is True
+            handled = await coalescer.submit(
+                SimpleNamespace(name="b1_fast"), send_cb, post_flush_cb
+            )
+            assert handled is True
+            burst1_flushed.set()
+
+        async def burst1_slow_submits():
+            assert coalescer.begin_render() is True
+            burst1_slow_started.set()
+            await burst2_b1_buffered.wait()
+            coalescer.end_render(will_submit=True)
+            req = SimpleNamespace(name="b1_slow")
+            handled = await coalescer.submit(req, send_cb, post_flush_cb)
+            assert handled is False
+            direct.append(req.name)
+            slow_submitted.set()
+
+        async def burst2_first():
+            await burst1_flushed.wait()
+            await burst2_second_started.wait()
+            assert coalescer.begin_render() is True
+            asyncio.get_running_loop().call_soon(burst2_b1_buffered.set)
+            handled = await coalescer.submit(
+                SimpleNamespace(name="b2_first"), send_cb, post_flush_cb
+            )
+            assert handled is True
+
+        async def burst2_second():
+            await burst1_flushed.wait()
+            assert coalescer.begin_render() is True
+            burst2_second_started.set()
+            await slow_submitted.wait()
+            await asyncio.sleep(0.002)
+            assert flushes == [["b1_fast"]], f"Burst 2 flushed prematurely: {flushes}"
+            handled = await coalescer.submit(
+                SimpleNamespace(name="b2_second"), send_cb, post_flush_cb
+            )
+            assert handled is True
+
+        await asyncio.gather(
+            burst1_fast(),
+            burst1_slow_submits(),
+            burst2_first(),
+            burst2_second(),
+        )
+        assert direct == ["b1_slow"]
+        assert flushes == [["b1_fast"], ["b2_first", "b2_second"]]
+
+    asyncio.run(run())
+
+
+def test_idle_burst_disabled_zero_quiet_and_stock_quiet_modes():
+    """Verify wait and coalescing across disabled (0/0), zero-quiet (20/0) and stock (20/0.4 ms)."""
+
+    async def run():
+        def make_send(record: list[tuple[str, int]]):
+            def _send(req):
+                record.append((req.name, getattr(req, "idle_burst_size", 0)))
+                fut = asyncio.get_running_loop().create_future()
+                fut.set_result(None)
+                return fut
+
+            return _send
+
+        # 1) Disabled (0 / 0): never tracks or buffers.
+        disabled = IdleBurstCoalescer(max_wait_s=0.0, quiet_s=0.0)
+        assert disabled.begin_render() is False
+        assert await disabled.submit(SimpleNamespace(name="d0"), make_send([])) is False
+
+        # 2) Zero quiet (20 ms / 0 ms): single request bypasses immediately with 0 ms wait,
+        #    while concurrent pre-rendered requests coalesce into one flush.
+        zero = IdleBurstCoalescer(max_wait_s=0.020, quiet_s=0.0)
+        assert zero.begin_render() is True
+        t0 = time.monotonic()
+        assert await zero.submit(SimpleNamespace(name="z_solo"), make_send([])) is False
+        assert (time.monotonic() - t0) < 0.002
+
+        zero_sent: list[tuple[str, int]] = []
+        assert zero.begin_render() is True
+        assert zero.begin_render() is True
+        res = await asyncio.gather(
+            zero.submit(SimpleNamespace(name="z0"), make_send(zero_sent)),
+            zero.submit(SimpleNamespace(name="z1"), make_send(zero_sent)),
+        )
+        assert res == [True, True]
+        assert zero_sent == [("z0", 2), ("z1", 2)]
+
+        # 3) Stock (20 ms / 0.4 ms): staggered second arrival within 0.4 ms joins burst.
+        stock = IdleBurstCoalescer(max_wait_s=0.020, quiet_s=0.0004)
+        stock_sent: list[tuple[str, int]] = []
+        send_stock = make_send(stock_sent)
+
+        async def stock_req(name: str, delay_s: float):
+            if delay_s:
+                await asyncio.sleep(delay_s)
+            assert stock.begin_render() is True
+            assert await stock.submit(SimpleNamespace(name=name), send_stock) is True
+
+        await asyncio.gather(stock_req("s0", 0.0), stock_req("s1", 0.0001))
+        assert stock_sent == [("s0", 2), ("s1", 2)]
+
+    asyncio.run(run())
+
+    # Zero-quiet drain_idle_burst_queue exits immediately without trailing sleep.
+    q: queue.Queue = queue.Queue()
+    add_tag = SimpleNamespace(name="ADD")
+    q.put((add_tag, SimpleNamespace(name="q1", idle_burst_size=2)))
+    seen: list[str] = []
+    t0 = time.monotonic()
+    drain_idle_burst_queue(
+        q,
+        lambda _t, p: seen.append(p.name),
+        lambda: 0,
+        lambda: True,
+        woke_from_idle=True,
+        idle_admitted=1,
+        expected_burst_size=3,
+        max_wait_s=0.020,
+        quiet_gap_s=0.0,
+    )
+    assert seen == ["q1"]
+    assert (time.monotonic() - t0) < 0.002
