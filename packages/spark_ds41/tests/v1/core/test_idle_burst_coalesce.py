@@ -385,3 +385,231 @@ def test_stamped_expected_burst_size_exits_drain_without_trailing_sleep(monkeypa
     )
     assert seen == ["b1", "b2"]
     assert (time.monotonic() - t0) < 0.002
+
+
+def test_idle_burst_cancelled_request_excluded_from_size_and_dispatch():
+    async def run():
+        events: list[tuple[str, str, int]] = []
+
+        def send(req):
+            events.append(("add", req.request_id, req.idle_burst_size))
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_result(None)
+            return fut
+
+        # Case 1: cancelled before sibling submits (abort ordered before flush).
+        coalescer = IdleBurstCoalescer(0.02, 0.0004)
+        assert coalescer.begin_render() is True
+        assert coalescer.begin_render() is True
+        first = asyncio.create_task(
+            coalescer.submit(SimpleNamespace(request_id="aborted"), send)
+        )
+        await asyncio.sleep(0)
+        first.cancel()
+        events.append(("abort", "aborted", 0))
+        await asyncio.gather(first, return_exceptions=True)
+        handled = await coalescer.submit(SimpleNamespace(request_id="live"), send)
+        assert handled is True
+        assert events == [("abort", "aborted", 0), ("add", "live", 1)]
+        assert coalescer.is_open is False
+
+        # Case 2: synchronous cancel immediately followed by flush before task resumes.
+        events.clear()
+        assert coalescer.begin_render() is True
+        assert coalescer.begin_render() is True
+        t_dead = asyncio.create_task(
+            coalescer.submit(SimpleNamespace(request_id="dead"), send)
+        )
+        t_live = asyncio.create_task(
+            coalescer.submit(SimpleNamespace(request_id="survivor"), send)
+        )
+        await asyncio.sleep(0)
+        t_dead.cancel()
+        coalescer.flush()
+        res_dead, res_live = await asyncio.gather(
+            t_dead, t_live, return_exceptions=True
+        )
+        assert isinstance(res_dead, asyncio.CancelledError)
+        assert res_live is True
+        assert events == [("add", "survivor", 1)]
+        assert coalescer.is_open is False
+
+    asyncio.run(run())
+
+
+def test_idle_burst_all_cancelled_skips_send_and_post_flush():
+    async def run():
+        sent: list[tuple[str, int]] = []
+        post_calls = 0
+
+        def send(req):
+            sent.append((req.request_id, req.idle_burst_size))
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_result(None)
+            return fut
+
+        def post_flush():
+            nonlocal post_calls
+            post_calls += 1
+
+        coalescer = IdleBurstCoalescer(0.02, 0.001)
+        assert coalescer.begin_render() is True
+        assert coalescer.begin_render() is True
+        t0 = asyncio.create_task(
+            coalescer.submit(SimpleNamespace(request_id="c0"), send, post_flush)
+        )
+        t1 = asyncio.create_task(
+            coalescer.submit(SimpleNamespace(request_id="c1"), send, post_flush)
+        )
+        await asyncio.sleep(0)
+        t0.cancel()
+        t1.cancel()
+        await asyncio.gather(t0, t1, return_exceptions=True)
+        assert coalescer.is_open is False
+        await asyncio.sleep(0.005)
+        assert sent == []
+        assert post_calls == 0
+
+        # Subsequent fresh burst succeeds normally.
+        assert coalescer.begin_render() is True
+        handled = await coalescer.submit(
+            SimpleNamespace(request_id="fresh"), send, post_flush
+        )
+        assert handled is True
+        assert sent == [("fresh", 1)]
+        assert post_calls == 1
+
+    asyncio.run(run())
+
+
+def test_idle_burst_post_flush_exception_resolves_waiters_awaits_sends_and_recovers():
+    import gc
+    import warnings
+
+    async def run():
+        started: list[tuple[str, int]] = []
+        awaited: list[str] = []
+        loop_errors: list[dict] = []
+
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _l, ctx: loop_errors.append(ctx))
+
+        def send_coro(req):
+            started.append((req.request_id, req.idle_burst_size))
+
+            async def _finish():
+                await asyncio.sleep(0)
+                awaited.append(req.request_id)
+
+            return _finish()
+
+        def failing_post():
+            raise RuntimeError("post-flush boom")
+
+        coalescer = IdleBurstCoalescer(0.02, 0.0004)
+        assert coalescer.begin_render() is True
+        assert coalescer.begin_render() is True
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            t0 = asyncio.create_task(
+                coalescer.submit(
+                    SimpleNamespace(request_id="r0"), send_coro, failing_post
+                )
+            )
+            t1 = asyncio.create_task(
+                coalescer.submit(
+                    SimpleNamespace(request_id="r1"), send_coro, failing_post
+                )
+            )
+            r0_res, r1_res = await asyncio.wait_for(
+                asyncio.gather(t0, t1, return_exceptions=True), timeout=0.5
+            )
+            gc.collect()
+
+        assert isinstance(r0_res, RuntimeError) and str(r0_res) == "post-flush boom"
+        assert isinstance(r1_res, RuntimeError) and str(r1_res) == "post-flush boom"
+        assert loop_errors == []
+        assert started == [("r0", 2), ("r1", 2)]
+        assert sorted(awaited) == ["r0", "r1"]
+        unawaited_warnings = [
+            str(w.message) for w in caught if "was never awaited" in str(w.message)
+        ]
+        assert unawaited_warnings == []
+        assert coalescer.is_open is False
+
+        # The next batch on the same coalescer succeeds cleanly.
+        started.clear()
+        awaited.clear()
+        post_ok = 0
+
+        def ok_post():
+            nonlocal post_ok
+            post_ok += 1
+
+        assert coalescer.begin_render() is True
+        assert coalescer.begin_render() is True
+        n0 = asyncio.create_task(
+            coalescer.submit(SimpleNamespace(request_id="n0"), send_coro, ok_post)
+        )
+        n1 = asyncio.create_task(
+            coalescer.submit(SimpleNamespace(request_id="n1"), send_coro, ok_post)
+        )
+        ok_res = await asyncio.wait_for(asyncio.gather(n0, n1), timeout=0.5)
+        assert ok_res == [True, True]
+        assert started == [("n0", 2), ("n1", 2)]
+        assert sorted(awaited) == ["n0", "n1"]
+        assert post_ok == 1
+
+    asyncio.run(run())
+
+
+def test_idle_burst_send_cb_exception_isolates_failing_waiter_and_skips_post_when_all_fail():
+    async def run():
+        sent: list[str] = []
+        post_calls = 0
+
+        def send_partial(req):
+            if req.request_id == "bad":
+                raise OSError("zmq send failed")
+            sent.append(req.request_id)
+
+            async def _done():
+                await asyncio.sleep(0)
+
+            return _done()
+
+        def post_cb():
+            nonlocal post_calls
+            post_calls += 1
+
+        coalescer = IdleBurstCoalescer(0.02, 0.0004)
+        assert coalescer.begin_render() is True
+        assert coalescer.begin_render() is True
+        t_bad = asyncio.create_task(
+            coalescer.submit(SimpleNamespace(request_id="bad"), send_partial, post_cb)
+        )
+        t_good = asyncio.create_task(
+            coalescer.submit(SimpleNamespace(request_id="good"), send_partial, post_cb)
+        )
+        res_bad, res_good = await asyncio.wait_for(
+            asyncio.gather(t_bad, t_good, return_exceptions=True), timeout=0.5
+        )
+        assert isinstance(res_bad, OSError)
+        assert res_good is True
+        assert sent == ["good"]
+        assert post_calls == 1
+
+        # If every send_cb raises, post_flush_cb must not be called.
+        post_calls = 0
+        assert coalescer.begin_render() is True
+        t_fail = asyncio.create_task(
+            coalescer.submit(SimpleNamespace(request_id="bad"), send_partial, post_cb)
+        )
+        (res_fail,) = await asyncio.wait_for(
+            asyncio.gather(t_fail, return_exceptions=True), timeout=0.5
+        )
+        assert isinstance(res_fail, OSError)
+        assert post_calls == 0
+
+    asyncio.run(run())
