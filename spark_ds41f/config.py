@@ -6,6 +6,7 @@ import argparse
 import ast
 import base64
 import concurrent.futures
+import contextvars
 import fcntl
 import functools
 import hashlib
@@ -385,6 +386,43 @@ if len(str(_TMP_BASE)) > 24 and Path("/tmp").is_dir():
 SSH_CONTROL_DIR = _TMP_BASE / f"spark-ssh-{os.getuid()}"
 
 
+_SSH_TIMEOUT: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "spark_ssh_timeout", default=None
+)
+DEFAULT_REMOTE_WRITE_TIMEOUT = 60.0
+
+
+class _SshTimeoutScope:
+    def __init__(self, seconds: float | None) -> None:
+        self._seconds = seconds
+        self._token: contextvars.Token[float | None] | None = None
+
+    def __enter__(self) -> None:
+        self._token = _SSH_TIMEOUT.set(self._seconds)
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._token is not None:
+            _SSH_TIMEOUT.reset(self._token)
+            self._token = None
+
+
+def ssh_timeout(seconds: float | None) -> _SshTimeoutScope:
+    """Bound run_ssh/remote_shell calls within this scope without altering call signatures."""
+    return _SshTimeoutScope(seconds)
+
+
+def _timeout_completed_process(
+    argv: list[str],
+    exc: subprocess.TimeoutExpired,
+    timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+    err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+    note = f"SSH command timed out after {timeout:g}s"
+    stderr = f"{err.rstrip()}\n{note}".lstrip() if err else note
+    return subprocess.CompletedProcess(argv, 124, stdout=out, stderr=stderr)
+
+
 def ssh_options() -> list[str]:
     """Batch-mode SSH options that reuse one connection per node.
 
@@ -395,43 +433,83 @@ def ssh_options() -> list[str]:
     return [
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
         "-o", "ControlMaster=auto",
         "-o", f"ControlPath={SSH_CONTROL_DIR}/%C",
         "-o", "ControlPersist=120",
     ]
 
 
-def run_ssh(nodes: dict, node: dict, *command: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [
-            "ssh",
-            *ssh_options(),
-            ssh_target(nodes, node),
-            shlex.join(command),
-        ],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+def run_ssh(
+    nodes: dict,
+    node: dict,
+    *command: str,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    effective_timeout = _SSH_TIMEOUT.get() if timeout is None else timeout
+    argv = [
+        "ssh",
+        *ssh_options(),
+        ssh_target(nodes, node),
+        shlex.join(command),
+    ]
+    try:
+        return subprocess.run(
+            argv,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=effective_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        assert effective_timeout is not None
+        return _timeout_completed_process(argv, exc, effective_timeout)
 
 
-def remote_shell(nodes: dict, node: dict, script: str) -> subprocess.CompletedProcess[str]:
-    return run_ssh(nodes, node, "bash", "-lc", script)
+def remote_shell(
+    nodes: dict,
+    node: dict,
+    script: str,
+    *,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return run_ssh(nodes, node, "bash", "-lc", script, timeout=timeout)
 
 
-def write_remote_file(nodes: dict, node: dict, path: str, text: str) -> subprocess.CompletedProcess[str]:
-    """Replace a file on a node atomically with the given text."""
+def write_remote_file(
+    nodes: dict,
+    node: dict,
+    path: str,
+    text: str,
+    *,
+    timeout: float | None = DEFAULT_REMOTE_WRITE_TIMEOUT,
+) -> subprocess.CompletedProcess[str]:
+    """Replace a file on a node atomically without disturbing sibling files."""
+    effective_timeout = _SSH_TIMEOUT.get() if timeout is None else timeout
     quoted = shlex.quote(path)
-    script = f"cat > {quoted}.tmp && mv {quoted}.tmp {quoted}"
-    return subprocess.run(
-        ["ssh", *ssh_options(), ssh_target(nodes, node), shlex.join(["bash", "-c", script])],
-        input=text,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
+    parent = shlex.quote(str(Path(path).parent))
+    name = shlex.quote(Path(path).name)
+    script = (
+        f"tmp=$(mktemp {parent}/.{name}.spark-tmp.XXXXXX) && "
+        'trap \'rm -f -- "$tmp"\' EXIT && '
+        f'cat > "$tmp" && [ ! -d {quoted} ] && mv -f -- "$tmp" {quoted} && trap - EXIT'
     )
+    argv = ["ssh", *ssh_options(), ssh_target(nodes, node), shlex.join(["bash", "-c", script])]
+    try:
+        return subprocess.run(
+            argv,
+            input=text,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=effective_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        assert effective_timeout is not None
+        return _timeout_completed_process(argv, exc, effective_timeout)
 
 
 HOME_VARIABLE = "$HOME"

@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import shlex
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -571,6 +573,206 @@ class BuddyDefragmentationBeforeLaunchTest(unittest.TestCase):
         self.assertNotIn("defrag", [kind for kind, _ in events])
         self.assertIn("launch", [kind for kind, _ in events])
         self.assertIn("no defragmentation before launch (host.defragment_before_start is false)", out)
+
+
+class RemoteWaitsAndReconciliationTest(unittest.TestCase):
+    def test_ssh_options_sets_server_alive_and_run_ssh_bounds_timeout(self) -> None:
+        opts = spark.ssh_options()
+        self.assertIn("ServerAliveInterval=15", opts)
+        self.assertIn("ServerAliveCountMax=3", opts)
+        with mock.patch.object(
+            spark.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(["ssh"], 5.0, output=b"partial", stderr=b"hung"),
+        ) as mocked:
+            result = spark.run_ssh(NODES3, NODES3["nodes"][0], "echo", "hi", timeout=5.0)
+        self.assertEqual(mocked.call_args.kwargs["timeout"], 5.0)
+        self.assertEqual(result.returncode, 124)
+        self.assertIn("timed out", result.stderr)
+        self.assertEqual(result.stdout, "partial")
+
+    def test_write_remote_file_preserves_unrelated_tmp_and_cleans_up_on_failure(self) -> None:
+        captured: list[list[str]] = []
+
+        def capture_run(argv, **kwargs):
+            captured.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "site.json"
+            unrelated_tmp = Path(directory) / "site.json.tmp"
+            target.write_text('{"old": 1}\n', encoding="utf-8")
+            unrelated_tmp.write_text("unrelated-content\n", encoding="utf-8")
+            with mock.patch.object(spark.subprocess, "run", side_effect=capture_run):
+                spark.write_remote_file(NODES3, NODES3["nodes"][0], str(target), '{"new": 2}\n')
+            remote_cmd = shlex.split(captured[0][-1])
+            self.assertEqual(remote_cmd[:2], ["bash", "-c"])
+            script = remote_cmd[2]
+            res = subprocess.run(["bash", "-c", script], input='{"new": 2}\n', text=True, capture_output=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"new": 2}\n')
+            self.assertEqual(unrelated_tmp.read_text(encoding="utf-8"), "unrelated-content\n")
+
+            # Simulate mv failure (target is a non-empty directory): temp file must be cleaned up.
+            target.unlink()
+            target.mkdir()
+            (target / "keep").write_text("x", encoding="utf-8")
+            failed = subprocess.run(["bash", "-c", script], input='{"fail": 3}\n', text=True, capture_output=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(unrelated_tmp.read_text(encoding="utf-8"), "unrelated-content\n")
+            leftovers = [p.name for p in Path(directory).iterdir() if "spark-tmp" in p.name]
+            self.assertEqual(leftovers, [])
+
+    def test_node_runtime_problems_passes_shape_to_remote_doctor_and_rejects_failed_probes(self) -> None:
+        cluster = {
+            "shape": "tp4-ring",
+            "deployment": {"repository": "https://example.com/r", "path": "{home}/r"},
+            "host": {"home": "/h"},
+            "container": {"name": "c", "image": "img", "expected_labels": {"vllm.tree": "t"}, "mounts": []},
+        }
+        doctor_cmds: list[tuple[str, ...]] = []
+
+        def fake_ssh(_nodes, _node, *argv):
+            if argv[:2] == ("test", "-f"):
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[0].endswith("/bin/spark"):
+                doctor_cmds.append(argv)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[:2] == ("sh", "-c"):
+                return subprocess.CompletedProcess(argv, 124, "", "SSH command timed out after 30s")
+            if argv[:3] == ("docker", "image", "inspect"):
+                labels = spark.json.dumps([{"Config": {"Labels": {"vllm.tree": "t"}}}])
+                return subprocess.CompletedProcess(argv, 0, labels, "")
+            if argv[:2] == ("docker", "ps"):
+                return subprocess.CompletedProcess(argv, 124, "", "SSH command timed out after 30s")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (
+            mock.patch.object(spark, "remote_repository_state", return_value=("a", "https://example.com/r", "")),
+            mock.patch.object(spark, "roce_gid_setting", return_value=(3, [])),
+            mock.patch.object(spark, "remote_shell", return_value=subprocess.CompletedProcess([], 0, "", "")),
+            mock.patch.object(spark, "roce_gid_findings", return_value=[]),
+            mock.patch.object(spark, "node_glp_problems", return_value=[]),
+            mock.patch.object(spark, "profile_committed", return_value=True),
+            mock.patch.object(spark, "run_ssh", side_effect=fake_ssh),
+        ):
+            problems = spark.node_runtime_problems(
+                cluster, NODES3, NODES3["nodes"][0], "a",
+                allow_existing=True, cluster_config="config/cluster.json",
+            )
+        self.assertEqual(len(doctor_cmds), 1)
+        self.assertIn("--shape", doctor_cmds[0])
+        self.assertIn("tp4-ring", doctor_cmds[0])
+        self.assertTrue(any("cannot verify mount sources" in p for p in problems), problems)
+        self.assertTrue(any("cannot inspect serving containers" in p for p in problems), problems)
+
+    def test_start_reconciles_timed_out_rename_and_launch_or_tracks_partial_for_rollback(self) -> None:
+        cluster = {"deployment": {"launch_enabled": True}, "container": {"name": "c", "image": "img"}}
+
+        def run_case(dgx3_running_after_timeout: bool):
+            guards: set[str] = set()
+            renamed_backups: set[str] = set()
+
+            def fake_ssh(_nodes, node, *argv):
+                if argv[:2] == ("docker", "rename"):
+                    renamed_backups.add(argv[3])
+                    if node["name"] == "dgx2":
+                        return subprocess.CompletedProcess(argv, 124, "", "SSH command timed out")
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if argv[:2] == ("docker", "inspect"):
+                    if "--format" in argv and argv[-1] == "c":
+                        if node["name"] == "dgx3":
+                            running = "true" if dgx3_running_after_timeout else "false"
+                            return subprocess.CompletedProcess(argv, 0, f"cid-dgx3\t{running}\n", "")
+                        return subprocess.CompletedProcess(argv, 0, "cid\ttrue\n", "")
+                    target = argv[-1]
+                    if target in renamed_backups:
+                        return subprocess.CompletedProcess(argv, 0, "[]", "")
+                    if target == "c" and node["name"] == "dgx2" and any(b.startswith("c-pre-") for b in renamed_backups):
+                        return subprocess.CompletedProcess(argv, 1, "", "No such object")
+                    return subprocess.CompletedProcess(argv, 0, "[]", "")
+                if argv[:2] == ("docker", "run"):
+                    if node["name"] == "dgx3":
+                        return subprocess.CompletedProcess(argv, 124, "", "SSH command timed out")
+                    return subprocess.CompletedProcess(argv, 0, f"cid-{node['name']}\n", "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            args = argparse.Namespace(
+                apply=True, replace=True, cluster_config="config/cluster.json",
+                change_shape=False, verbose=False, unqualified_shape=False,
+            )
+            out = io.StringIO()
+            with (
+                mock.patch.object(spark, "configuration", return_value=(cluster, NODES3, {})),
+                mock.patch.object(spark, "expected_command", return_value=TP3),
+                mock.patch.object(spark, "live_engine", return_value=None),
+                mock.patch.object(spark, "start_findings", return_value=[]),
+                mock.patch.object(spark, "rendered_docker_command", return_value=["docker", "run", "-d", "--name", "c", "img"]),
+                mock.patch.object(spark, "stop_memguard", side_effect=lambda c, n, nd: guards.discard(nd["name"])),
+                mock.patch.object(spark, "start_memguard", side_effect=lambda c, n, nd, *a, **kw: guards.add(nd["name"])),
+                mock.patch.object(spark, "start_memguards"),
+                mock.patch.object(spark, "memguard_is_active", side_effect=lambda c, n, nd: nd["name"] in guards),
+                mock.patch.object(spark, "defragment_buddy_memory"),
+                mock.patch.object(spark, "wait_for_memory_recovery"),
+                mock.patch.object(spark, "wait_for_api"),
+                mock.patch.object(spark, "preserve_failed_start_logs", return_value=None),
+                mock.patch.object(spark, "restore_containers") as restore,
+                mock.patch.object(spark, "run_ssh", side_effect=fake_ssh),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(out),
+            ):
+                code = spark.command_cluster_start(args)
+            return code, restore, out.getvalue()
+
+        code_ok, restore_ok, out_ok = run_case(dgx3_running_after_timeout=True)
+        self.assertEqual(code_ok, 0, out_ok)
+        restore_ok.assert_not_called()
+
+        code_fail, restore_fail, _ = run_case(dgx3_running_after_timeout=False)
+        self.assertEqual(code_fail, 1)
+        restore_fail.assert_called_once()
+        started_nodes = [n["name"] for n in restore_fail.call_args.args[3]]
+        self.assertIn("dgx3", started_nodes)
+
+    def test_stop_reconciles_timed_out_stop_and_rm(self) -> None:
+        removed: set[str] = set()
+        stopped: set[str] = set()
+
+        def fake_ssh(_nodes, node, *argv):
+            if argv[:2] == ("docker", "stop"):
+                stopped.add(node["name"])
+                if node["name"] == "dgx2":
+                    return subprocess.CompletedProcess(argv, 124, "", "SSH command timed out")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[:2] == ("docker", "rm"):
+                removed.add(node["name"])
+                if node["name"] == "dgx3":
+                    return subprocess.CompletedProcess(argv, 124, "", "SSH command timed out")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[:2] == ("docker", "inspect"):
+                if "--format" in argv:
+                    running = "false" if node["name"] in stopped else "true"
+                    return subprocess.CompletedProcess(argv, 0, f"{running}\n", "")
+                if node["name"] in removed:
+                    return subprocess.CompletedProcess(argv, 1, "", "No such container")
+                return subprocess.CompletedProcess(argv, 0, "[]", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        args = argparse.Namespace(apply=True, cluster_config="config/cluster.json", remove=True, parallel=False)
+        out = io.StringIO()
+        with (
+            mock.patch.object(spark, "configuration", return_value=(CLUSTER, NODES3, {})),
+            mock.patch.object(spark, "expected_command", return_value=TP3),
+            mock.patch.object(spark, "live_engine", return_value=live(TP3)),
+            mock.patch.object(spark, "stop_memguard"),
+            mock.patch.object(spark, "memguard_is_active", return_value=False),
+            mock.patch.object(spark, "defragment_buddy_memory"),
+            mock.patch.object(spark, "run_ssh", side_effect=fake_ssh),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(out),
+        ):
+            code = spark.command_cluster_stop(args)
+        self.assertEqual(code, 0, out.getvalue())
 
 
 if __name__ == "__main__":

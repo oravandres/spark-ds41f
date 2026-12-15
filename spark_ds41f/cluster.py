@@ -40,6 +40,51 @@ import recipe as cluster_recipe
 from .config import *  # noqa: F401,F403
 from .doctor import *  # noqa: F401,F403
 
+SSH_PROBE_TIMEOUT = 30.0
+SSH_DOCKER_STOP_TIMEOUT = 90.0
+SSH_LAUNCH_TIMEOUT = 120.0
+
+
+def _is_uncertain_ssh_exit(returncode: int) -> bool:
+    """Exit 124 (timeout) or 255 (SSH disconnect) leaves remote completion uncertain."""
+    return returncode in (124, 255)
+
+
+def _remote_doctor_command(repo: str, cluster_config: str, cluster: dict) -> list[str]:
+    cmd = [f"{repo}/bin/spark", "--cluster-config", cluster_config]
+    if cluster.get("shape"):
+        cmd.extend(["--shape", str(cluster["shape"])])
+    cmd.append("doctor")
+    return cmd
+
+
+def _reconcile_container_stopped(nodes: dict, node: dict, name: str) -> bool:
+    with ssh_timeout(SSH_PROBE_TIMEOUT):
+        probe = run_ssh(nodes, node, "docker", "inspect", "--format", "{{.State.Running}}", name)
+    return probe.returncode == 0 and probe.stdout.strip() == "false"
+
+
+def _reconcile_container_renamed(nodes: dict, node: dict, name: str, backup: str) -> bool:
+    with ssh_timeout(SSH_PROBE_TIMEOUT):
+        backup_exists = run_ssh(nodes, node, "docker", "inspect", backup)
+        old_exists = run_ssh(nodes, node, "docker", "inspect", name)
+    return (
+        backup_exists.returncode == 0
+        and old_exists.returncode != 0
+        and not _is_uncertain_ssh_exit(old_exists.returncode)
+    )
+
+
+def _reconcile_container_launched(nodes: dict, node: dict, name: str) -> tuple[bool, bool, str]:
+    """Return (exists, running, container_id) after an uncertain docker run outcome."""
+    with ssh_timeout(SSH_PROBE_TIMEOUT):
+        probe = run_ssh(nodes, node, "docker", "inspect", "--format", "{{.Id}}\t{{.State.Running}}", name)
+    if probe.returncode != 0:
+        return False, False, ""
+    cid, _, running = probe.stdout.strip().partition("\t")
+    return True, running == "true", cid or name
+
+
 def deployment_order(nodes: dict) -> list[dict]:
     workers = sorted(
         (node for node in nodes["nodes"] if not node["head"]),
@@ -385,10 +430,17 @@ def node_runtime_problems(
             )
         )
     _, hcas = roce_gid_setting(cluster, node)
-    gids = remote_shell(nodes, node, roce_gid_query(hcas))
-    problems.extend(roce_gid_findings(cluster, node, gids.stdout, hcas=hcas))
+    with ssh_timeout(SSH_PROBE_TIMEOUT):
+        gids = remote_shell(nodes, node, roce_gid_query(hcas))
+    if hcas and gids.returncode:
+        detail = gids.stderr.strip() or gids.stdout.strip() or f"exit {gids.returncode}"
+        problems.append(f"{node['name']}: cannot query RoCE GIDs: {detail}")
+    else:
+        problems.extend(roce_gid_findings(cluster, node, gids.stdout, hcas=hcas))
     problems.extend(unrecorded_subnet_problems(nodes, node, hcas))
-    if run_ssh(nodes, node, "test", "-f", f"{repo}/{cluster_config}").returncode:
+    with ssh_timeout(SSH_PROBE_TIMEOUT):
+        has_profile = run_ssh(nodes, node, "test", "-f", f"{repo}/{cluster_config}").returncode == 0
+    if not has_profile:
         # The node's doctor would only fail on the missing file.
         problems.append(
             Drift(f"{node['name']}: has no {cluster_config}")
@@ -396,35 +448,39 @@ def node_runtime_problems(
             else missing_profile(node, cluster_config)
         )
     else:
-        doctor = run_ssh(
-            nodes,
-            node,
-            f"{repo}/bin/spark",
-            "--cluster-config",
-            cluster_config,
-            "doctor",
-        )
+        with ssh_timeout(SSH_PROBE_TIMEOUT):
+            doctor = run_ssh(
+                nodes,
+                node,
+                *_remote_doctor_command(repo, cluster_config, cluster),
+            )
         if doctor.returncode:
             detail = doctor.stdout.strip() or doctor.stderr.strip()
             problems.append(f"{node['name']}: repository doctor failed: {detail}")
-    mounts = run_ssh(nodes, node, "sh", "-c", mount_test_script(cluster))
-    for line in mounts.stdout.splitlines():
-        mode, _, source = line.partition(" ")
-        hint = (
-            f" (`cluster sync --apply` creates it, or run `mkdir -p {source}` on the node)"
-            if source in checkout_mount_sources(cluster, repository_path(cluster)) else ""
-        )
-        problems.append(f"{node['name']}: {mode} mount source is unavailable: {source}{hint}")
+    with ssh_timeout(SSH_PROBE_TIMEOUT):
+        mounts = run_ssh(nodes, node, "sh", "-c", mount_test_script(cluster))
+    if mounts.returncode:
+        detail = mounts.stderr.strip() or mounts.stdout.strip() or f"exit {mounts.returncode}"
+        problems.append(f"{node['name']}: cannot verify mount sources: {detail}")
+    else:
+        for line in mounts.stdout.splitlines():
+            mode, _, source = line.partition(" ")
+            hint = (
+                f" (`cluster sync --apply` creates it, or run `mkdir -p {source}` on the node)"
+                if source in checkout_mount_sources(cluster, repository_path(cluster)) else ""
+            )
+            problems.append(f"{node['name']}: {mode} mount source is unavailable: {source}{hint}")
     problems.extend(node_model_problems(cluster, nodes, node))
     problems.extend(node_glp_problems(cluster, nodes, node))
-    image = run_ssh(
-        nodes,
-        node,
-        "docker",
-        "image",
-        "inspect",
-        cluster["container"]["image"],
-    )
+    with ssh_timeout(SSH_PROBE_TIMEOUT):
+        image = run_ssh(
+            nodes,
+            node,
+            "docker",
+            "image",
+            "inspect",
+            cluster["container"]["image"],
+        )
     # Sync copies the image from the head (where start and sync run) to the other nodes;
     # a head without the right build needs a build instead.
     if image.returncode:
@@ -448,21 +504,28 @@ def node_runtime_problems(
             if labels.get(key) != wanted:
                 finding = f"{node['name']}: image label {key}={labels.get(key)!r}, expected {wanted!r}"
                 problems.append(finding if node["head"] else Drift(finding))
-    existing = run_ssh(nodes, node, "docker", "inspect", name)
+    with ssh_timeout(SSH_PROBE_TIMEOUT):
+        existing = run_ssh(nodes, node, "docker", "inspect", name)
     if existing.returncode == 0 and not allow_existing:
         problems.append(f"{node['name']}: {existing_container_message(name, existing.stdout)}")
     # --replace replaces only a container of this profile's name: an engine serving under
     # another (an arm from before the rename to spark-ds41f, or after it) would keep the GPU.
-    others = run_ssh(nodes, node, "docker", "ps", *serving_filters(cluster),
-                     "--format", f'{{{{.Names}}}}\t{{{{.Label "{PROFILE_LABEL}"}}}}')
-    for line in others.stdout.splitlines():
-        other, _, profile = line.partition("\t")
-        if other and other != name:
-            problems.append(
-                f"{node['name']}: {other} is serving; stop it with its own profile before starting {name}: "
-                f"{stop_own_profile({'profile': profile or None})}"
-            )
-    sudo = run_ssh(nodes, node, "sudo", "-n", "true")
+    with ssh_timeout(SSH_PROBE_TIMEOUT):
+        others = run_ssh(nodes, node, "docker", "ps", *serving_filters(cluster),
+                         "--format", f'{{{{.Names}}}}\t{{{{.Label "{PROFILE_LABEL}"}}}}')
+    if others.returncode:
+        detail = others.stderr.strip() or others.stdout.strip() or f"exit {others.returncode}"
+        problems.append(f"{node['name']}: cannot inspect serving containers: {detail}")
+    else:
+        for line in others.stdout.splitlines():
+            other, _, profile = line.partition("\t")
+            if other and other != name:
+                problems.append(
+                    f"{node['name']}: {other} is serving; stop it with its own profile before starting {name}: "
+                    f"{stop_own_profile({'profile': profile or None})}"
+                )
+    with ssh_timeout(SSH_PROBE_TIMEOUT):
+        sudo = run_ssh(nodes, node, "sudo", "-n", "true")
     if sudo.returncode:
         problems.append(f"{node['name']}: passwordless sudo is unavailable for memguard")
     return problems
@@ -686,14 +749,12 @@ def command_cluster_sync(args: argparse.Namespace) -> int:
                 if made.returncode:
                     detail = made.stderr.strip() or made.stdout.strip()
                     raise RuntimeError(f"{node['name']}: cannot create {directory}: {detail}")
-            doctor = run_ssh(
-                nodes,
-                node,
-                f"{path}/bin/spark",
-                "--cluster-config",
-                config_relative,
-                "doctor",
-            )
+            with ssh_timeout(SSH_PROBE_TIMEOUT):
+                doctor = run_ssh(
+                    nodes,
+                    node,
+                    *_remote_doctor_command(path, config_relative, cluster),
+                )
             if doctor.returncode:
                 detail = doctor.stdout.strip() or doctor.stderr.strip()
                 raise RuntimeError(f"{node['name']}: doctor failed after checkout: {detail}")
@@ -1268,16 +1329,27 @@ def command_cluster_start(args: argparse.Namespace) -> int:
             stage = "replace"
             def replace(node: dict) -> tuple[str | None, str | None]:
                 """Stop and keep one node's old container; return (backup, error)."""
-                exists = run_ssh(nodes, node, "docker", "inspect", name)
+                with ssh_timeout(SSH_PROBE_TIMEOUT):
+                    exists = run_ssh(nodes, node, "docker", "inspect", name)
                 if exists.returncode:
                     return None, None
                 backup = f"{name}-{backup_suffix}"
-                stopped = run_ssh(nodes, node, "docker", "stop", "--time", "60", name)
-                if stopped.returncode:
+                with ssh_timeout(SSH_DOCKER_STOP_TIMEOUT):
+                    stopped = run_ssh(nodes, node, "docker", "stop", "--time", "60", name)
+                if stopped.returncode and not (
+                    _is_uncertain_ssh_exit(stopped.returncode)
+                    and _reconcile_container_stopped(nodes, node, name)
+                ):
                     return None, f"{node['name']}: could not stop {name}"
-                renamed = run_ssh(nodes, node, "docker", "rename", name, backup)
+                with ssh_timeout(SSH_PROBE_TIMEOUT):
+                    renamed = run_ssh(nodes, node, "docker", "rename", name, backup)
                 if renamed.returncode:
-                    run_ssh(nodes, node, "docker", "start", name)
+                    if _is_uncertain_ssh_exit(renamed.returncode) and _reconcile_container_renamed(
+                        nodes, node, name, backup
+                    ):
+                        return backup, None
+                    with ssh_timeout(SSH_PROBE_TIMEOUT):
+                        run_ssh(nodes, node, "docker", "start", name)
                     return None, f"{node['name']}: could not preserve {name}"
                 return backup, None
 
@@ -1308,8 +1380,23 @@ def command_cluster_start(args: argparse.Namespace) -> int:
                     f"{node['name']}: pre-armed startup memguard is not active; "
                     "refusing launch",
                 )
-            result = run_ssh(nodes, node, *launch_command(cluster, node, config_relative))
+            with ssh_timeout(SSH_LAUNCH_TIMEOUT):
+                result = run_ssh(nodes, node, *launch_command(cluster, node, config_relative))
             if result.returncode:
+                if _is_uncertain_ssh_exit(result.returncode):
+                    exists, running, cid = _reconcile_container_launched(nodes, node, name)
+                    if exists and running:
+                        return (
+                            node,
+                            f"{node['name']}: launched {cid} (reconciled after SSH error, {elapsed()})",
+                            None,
+                        )
+                    if exists:
+                        detail = result.stderr.strip() or result.stdout.strip()
+                        return node, None, (
+                            f"{node['name']} rank={node['rank']}: launch uncertain "
+                            f"(exit={result.returncode} {elapsed()}); container created but not running: {detail}"
+                        )
                 detail = result.stderr.strip() or result.stdout.strip()
                 return None, None, (
                     f"{node['name']} rank={node['rank']}: launch failed "
@@ -1416,15 +1503,26 @@ def command_cluster_stop(args: argparse.Namespace) -> int:
         if memguard_is_active(cluster, nodes, node):
             detail = guard.stderr.strip() or "unit remains active"
             return [], [f"{node['name']}: could not stop memguard: {detail}"]
-        exists = run_ssh(nodes, node, "docker", "inspect", name)
+        with ssh_timeout(SSH_PROBE_TIMEOUT):
+            exists = run_ssh(nodes, node, "docker", "inspect", name)
         if exists.returncode:
             return [f"{node['name']}: {name} is already absent"], []
-        stopped = run_ssh(nodes, node, "docker", "stop", "--time", "60", name)
-        if stopped.returncode:
+        with ssh_timeout(SSH_DOCKER_STOP_TIMEOUT):
+            stopped = run_ssh(nodes, node, "docker", "stop", "--time", "60", name)
+        if stopped.returncode and not (
+            _is_uncertain_ssh_exit(stopped.returncode)
+            and _reconcile_container_stopped(nodes, node, name)
+        ):
             return [], [f"{node['name']}: {stopped.stderr.strip()}"]
         if args.remove:
-            removed = run_ssh(nodes, node, "docker", "rm", name)
+            with ssh_timeout(SSH_PROBE_TIMEOUT):
+                removed = run_ssh(nodes, node, "docker", "rm", name)
             if removed.returncode:
+                if _is_uncertain_ssh_exit(removed.returncode):
+                    with ssh_timeout(SSH_PROBE_TIMEOUT):
+                        still_there = run_ssh(nodes, node, "docker", "inspect", name)
+                    if still_there.returncode != 0 and not _is_uncertain_ssh_exit(still_there.returncode):
+                        return [], []
                 return [], [f"{node['name']}: {removed.stderr.strip()}"]
         return [], []
 
