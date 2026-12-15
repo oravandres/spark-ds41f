@@ -2,13 +2,37 @@
 set -euo pipefail
 
 tag=spark-management-health
+state_dir="${SPARK_HEALTH_STATE_DIR:-/run/spark-management-health}"
+cursor_file="$state_dir/ssh.cursor"
 
+check_ssh_throttling() {
+  mkdir -p "$state_dir"
+  local tmp_cursor="$state_dir/ssh.cursor.tmp.$$"
+  local journal_out=""
+  local -a journal_args=(--quiet --unit ssh.service --no-pager --cursor-file "$tmp_cursor")
+  if [[ -f "$cursor_file" ]]; then
+    cp -f "$cursor_file" "$tmp_cursor"
+  else
+    journal_args+=(--since '90 seconds ago')
+  fi
+  if ! journal_out=$(journalctl "${journal_args[@]}"); then
+    rm -f "$tmp_cursor"
+    logger -t "$tag" "SSH journal read failed; leaving cursor unchanged"
+    return 1
+  fi
+  if [[ -f "$tmp_cursor" ]]; then
+    mv -f "$tmp_cursor" "$cursor_file"
+  fi
+  grep -q 'beginning MaxStartups throttling' <<<"$journal_out"
+}
+
+ssh_listeners=""
 if ! systemctl is-active --quiet ssh.service \
-  || [[ -z "$(ss -H -ltn 'sport = :22')" ]]; then
+  || ! ssh_listeners=$(ss -H -ltn 'sport = :22') \
+  || [[ -z "$ssh_listeners" ]]; then
   logger -t "$tag" "SSH listener is unavailable; restarting ssh.service"
   systemctl restart ssh.service
-elif grep -q 'beginning MaxStartups throttling' \
-  < <(journalctl --quiet --unit ssh.service --since '90 seconds ago' --no-pager); then
+elif check_ssh_throttling; then
   logger -t "$tag" "SSH entered MaxStartups throttling; restarting its listener"
   systemctl restart ssh.service
 fi

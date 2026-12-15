@@ -7,27 +7,59 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-backup=/var/lib/spark-ds41f/kernel-64k-boot
-legacy=/var/lib/spark3/kernel-64k-boot
+prefix="${SPARK_ROOT_PREFIX:-}"
+backup="$prefix/var/lib/spark-ds41f/kernel-64k-boot"
+legacy="$prefix/var/lib/spark3/kernel-64k-boot"
+swap_file="$prefix/swap-64k.img"
+fstab_file="$prefix/etc/fstab"
+proc_swaps="$prefix/proc/swaps"
+sbin_dir="$prefix/usr/local/sbin"
+systemd_dir="$prefix/etc/systemd/system"
+
 if [ -d "$legacy" ] && [ ! -e "$backup" ]; then
   mkdir -p "$(dirname "$backup")"
   mv "$legacy" "$backup"
-  rmdir /var/lib/spark3 2>/dev/null || true
+  rmdir "$prefix/var/lib/spark3" 2>/dev/null || true
 fi
-mkdir -p "$backup"
-test -e "$backup/fstab.before" || cp -a /etc/fstab "$backup/fstab.before"
-if [ ! -e /swap-64k.img ]; then
-  (umask 077; fallocate -l 16G /swap-64k.img)
-  chmod 600 /swap-64k.img
-  mkswap --pagesize 65536 /swap-64k.img
+mkdir -p "$backup" "$sbin_dir" "$systemd_dir"
+test -e "$backup/fstab.before" || cp -a "$fstab_file" "$backup/fstab.before"
+
+has_swap64k_sig() {
+  python3 - "$1" <<'PY'
+import sys
+try:
+    with open(sys.argv[1], "rb") as f:
+        f.seek(65536 - 10)
+        raise SystemExit(0 if f.read(10) == b"SWAPSPACE2" else 1)
+except OSError:
+    raise SystemExit(1)
+PY
+}
+
+if [ ! -e "$swap_file" ]; then
+  (umask 077; fallocate -l 16G "$swap_file")
+  chmod 600 "$swap_file"
+  mkswap --pagesize 65536 "$swap_file"
+elif ! has_swap64k_sig "$swap_file"; then
+  if [ -r "$proc_swaps" ] && awk -v target="$swap_file" '$1 == target || $1 == "/swap-64k.img" {found=1} END {exit !found}' "$proc_swaps"; then
+    echo "$swap_file is active without a 64 KiB swap signature; run swapoff first" >&2
+    exit 1
+  fi
+  chmod 600 "$swap_file"
+  mkswap --pagesize 65536 "$swap_file"
 fi
-python3 - <<'PY'
+
+python3 - "$swap_file" "$fstab_file" <<'PY'
+import os, sys, tempfile
 from pathlib import Path
-with open("/swap-64k.img", "rb") as f:
+
+swap_path, fstab_path = Path(sys.argv[1]), Path(sys.argv[2])
+with swap_path.open("rb") as f:
     f.seek(65536 - 10)
     assert f.read(10) == b"SWAPSPACE2", "64 KiB swap signature missing"
-p = Path("/etc/fstab")
-lines = p.read_text().splitlines()
+
+original = fstab_path.read_text(encoding="utf-8")
+lines = original.splitlines()
 found = 0
 for i, line in enumerate(lines):
     words = line.split()
@@ -36,17 +68,28 @@ for i, line in enumerate(lines):
         words[3] = ",".join([x for x in words[3].split(",") if x not in ("sw", "auto", "noauto")] + ["noauto"])
         lines[i] = "\t".join(words)
         found += 1
-assert found == 1, "expected exactly one existing swap entry"
-p.write_text("\n".join(lines) + "\n")
+assert found == 1, f"expected exactly one /swap.img entry in {fstab_path}, found {found}"
+updated = "\n".join(lines) + "\n"
+if updated != original:
+    fd, tmp_name = tempfile.mkstemp(dir=fstab_path.parent, prefix=".fstab.spark-tmp.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(updated)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, fstab_path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
 PY
-install -m 0755 "$root/host/kernel-memory/spark-ds41f-kernel-memory" /usr/local/sbin/spark-ds41f-kernel-memory
-install -m 0644 "$root/host/kernel-memory/spark-ds41f-kernel-memory.service" /etc/systemd/system/spark-ds41f-kernel-memory.service
-if [ -e /etc/systemd/system/spark3-kernel-memory.service ]; then
+install -m 0755 "$root/host/kernel-memory/spark-ds41f-kernel-memory" "$sbin_dir/spark-ds41f-kernel-memory"
+install -m 0644 "$root/host/kernel-memory/spark-ds41f-kernel-memory.service" "$systemd_dir/spark-ds41f-kernel-memory.service"
+if [ -e "$systemd_dir/spark3-kernel-memory.service" ]; then
   systemctl disable spark3-kernel-memory.service
-  rm /etc/systemd/system/spark3-kernel-memory.service
+  rm "$systemd_dir/spark3-kernel-memory.service"
 fi
-rm -f /usr/local/sbin/spark3-kernel-memory /usr/local/sbin/spark-kernel-memory
+rm -f "$sbin_dir/spark3-kernel-memory" "$sbin_dir/spark-kernel-memory"
 systemctl daemon-reload
 systemctl enable spark-ds41f-kernel-memory.service
-systemd-analyze verify /etc/systemd/system/spark-ds41f-kernel-memory.service
+systemd-analyze verify "$systemd_dir/spark-ds41f-kernel-memory.service"
 echo "Boot memory support installed; current swap and running memory policy unchanged."

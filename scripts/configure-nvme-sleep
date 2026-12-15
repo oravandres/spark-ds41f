@@ -6,15 +6,44 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exec sudo "$0" "$@"
 fi
 
-echo 2000 >/sys/module/nvme_core/parameters/apst_primary_timeout_ms
-echo 60000 >/sys/module/nvme_core/parameters/apst_secondary_timeout_ms
-for c in /sys/class/nvme/nvme*; do
-  [ -e "$c/power/pm_qos_latency_tolerance_us" ] || continue
-  t=$(cat "$c/power/pm_qos_latency_tolerance_us")
-  echo $((t - 1)) >"$c/power/pm_qos_latency_tolerance_us"
-  echo "$t" >"$c/power/pm_qos_latency_tolerance_us"
+sys_root="${SPARK_SYS_ROOT:-/sys}"
+etc_root="${SPARK_ETC_ROOT:-/etc}"
+primary="$sys_root/module/nvme_core/parameters/apst_primary_timeout_ms"
+secondary="$sys_root/module/nvme_core/parameters/apst_secondary_timeout_ms"
+
+for param in "$primary" "$secondary"; do
+  if [[ ! -e "$param" ]]; then
+    echo "missing NVMe APST parameter: $param" >&2
+    exit 1
+  fi
 done
-echo "options nvme_core apst_primary_timeout_ms=2000 apst_secondary_timeout_ms=60000" \
-  >/etc/modprobe.d/nvme-apst.conf
+
+echo 2000 >"$primary"
+echo 60000 >"$secondary"
+for c in "$sys_root"/class/nvme/nvme*; do
+  qos="$c/power/pm_qos_latency_tolerance_us"
+  [ -e "$qos" ] || continue
+  t=$(cat "$qos")
+  if [[ "$t" =~ ^[0-9]+$ ]]; then
+    if (( t > 0 )); then
+      echo $((t - 1)) >"$qos"
+    else
+      echo 1 >"$qos"
+    fi
+    echo "$t" >"$qos"
+  fi
+done
+
+modprobe_dir="$etc_root/modprobe.d"
+mkdir -p "$modprobe_dir"
+conf="$modprobe_dir/nvme-apst.conf"
+desired="options nvme_core apst_primary_timeout_ms=2000 apst_secondary_timeout_ms=60000"
+if [[ ! -f "$conf" ]] || [[ "$(cat "$conf")" != "$desired" ]]; then
+  tmp=$(mktemp "$modprobe_dir/.nvme-apst.conf.tmp.XXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  printf '%s\n' "$desired" >"$tmp"
+  mv -f -- "$tmp" "$conf"
+  trap - EXIT
+fi
 update-initramfs -u
 echo "Configured NVMe APST timeouts (2000 ms / 60000 ms)."

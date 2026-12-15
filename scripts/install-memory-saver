@@ -3,8 +3,21 @@
 # Run on each node with the serving cluster stopped.
 set -euo pipefail
 
+missing=()
+for tool in git python3 docker dkms mokutil modprobe depmod update-initramfs; do
+  command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+done
+if [ "${#missing[@]}" -gt 0 ]; then
+  echo "Missing prerequisites: ${missing[*]}" >&2
+  exit 2
+fi
+
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-readarray -t pin < <(python3 - "$root/config/kernel-trial.json" <<'PY'
+prefix="${SPARK_ROOT_PREFIX:-}"
+pin=()
+while IFS= read -r line; do
+  pin+=("$line")
+done < <(python3 - "$root/config/kernel-trial.json" <<'PY'
 import json, sys
 p = json.load(open(sys.argv[1]))
 m = p["memory_saver"]
@@ -15,7 +28,11 @@ print(p["candidate"])
 PY
 )
 
-test -z "$(docker ps -q --filter name=^spark-ds41f$ --filter name=^dsv41-karmic-kraken$)"
+running_containers=$(docker ps -q --filter name=^spark-ds41f$ --filter name=^dsv41-karmic-kraken$)
+if [ -n "$running_containers" ]; then
+  echo "Stop the serving container before installing memory-saver ($running_containers)" >&2
+  exit 1
+fi
 source_dir="$HOME/projects/dgx-spark-memory-saver"
 if [ ! -e "$source_dir" ]; then
   git clone "${pin[0]}" "$source_dir"
@@ -27,25 +44,28 @@ git -C "$source_dir" checkout --detach "${pin[1]}"
 cd "$source_dir"
 ./scripts/check
 
-sudo mokutil --test-key /root/.local/share/dgx-spark-fan-control/keys/MOK.der || true
-sudo python3 - <<'PY'
+key_dir="$prefix/root/.local/share/dgx-spark-fan-control/keys"
+sudo mokutil --test-key "$key_dir/MOK.der" || true
+sudo python3 - "$key_dir" <<'PY'
 import sys
 sys.path.insert(0, "scripts")
 from signing import check_pair, require_enrolled
 from pathlib import Path
-p = Path("/root/.local/share/dgx-spark-fan-control/keys")
+p = Path(sys.argv[1])
 check_pair(p / "MOK.priv", p / "MOK.der")
 require_enrolled(p / "MOK.der")
 PY
 
 version=${pin[2]}
 kernel=${pin[3]}
-destination="/usr/src/dgx-spark-memory-saver-$version"
-test ! -e "$destination"
+destination="$prefix/usr/src/dgx-spark-memory-saver-$version"
 for old in $(dkms status -m dgx-spark-memory-saver | sed -n 's|^dgx-spark-memory-saver/\([^,:]*\)[,:].*|\1|p' | sort -u); do
   sudo dkms remove -m dgx-spark-memory-saver -v "$old" --all
 done
 test -z "$(dkms status -m dgx-spark-memory-saver)"
+if [ -e "$destination" ]; then
+  sudo rm -rf -- "$destination"
+fi
 sudo install -d "$destination/scripts" "$destination/patches" "$destination/packaging"
 sudo install -m 0644 dkms.conf compatibility.json provenance.json provenance-610.json "$destination/"
 sudo install -m 0755 scripts/driver-build scripts/refresh-initramfs "$destination/scripts/"
@@ -55,17 +75,33 @@ sudo install -m 0644 patches/0001-pack-user-leaf-tables.patch \
 sudo install -m 0644 packaging/enable-packing.patch "$destination/packaging/"
 sudo dkms add -m dgx-spark-memory-saver -v "$version"
 sudo dkms build -m dgx-spark-memory-saver -v "$version" -k "$kernel"
-if [ "$(uname -r)" = "$kernel" ] && [ -d /sys/module/nvidia_uvm ]; then
+
+uvm_unloaded=0
+restore_uvm_on_exit() {
+  local status=$?
+  if [ "$uvm_unloaded" -eq 1 ]; then
+    if ! sudo modprobe nvidia_uvm; then
+      echo "ERROR: failed to reload nvidia_uvm after installation failure" >&2
+    fi
+  fi
+  return "$status"
+}
+trap restore_uvm_on_exit EXIT
+
+if [ "$(uname -r)" = "$kernel" ] && [ -d "$prefix/sys/module/nvidia_uvm" ]; then
   if sudo fuser /dev/nvidia-uvm; then
     echo "Stop GPU clients first" >&2
     exit 1
   fi
   sudo modprobe -r nvidia_uvm
+  uvm_unloaded=1
 fi
 sudo dkms install -m dgx-spark-memory-saver -v "$version" -k "$kernel"
 sudo depmod "$kernel"
 sudo update-initramfs -u -k "$kernel"
-if [ "$(uname -r)" = "$kernel" ]; then
+if [ "$uvm_unloaded" -eq 1 ]; then
   sudo modprobe nvidia_uvm
+  uvm_unloaded=0
 fi
+trap - EXIT
 ./scripts/status --json
