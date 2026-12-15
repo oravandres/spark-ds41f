@@ -664,17 +664,20 @@ def write_layer_expert_file(
                 0o644,
             )
 
+        file_written = 0
+
         def _write_all_aligned(payload: memoryview) -> None:
-            nonlocal fd, used_odirect
+            nonlocal fd, used_odirect, file_written
             pos = 0
             total = len(payload)
             while pos < total:
                 step = min(bounce_cap, total - pos)
                 mm_view[:step] = payload[pos : pos + step]
+                slice_view = mm_view[:step]
                 try:
-                    n = os.write(fd, mm_view[:step])
+                    n = os.write(fd, slice_view)
                 except OSError as exc:
-                    if used_odirect and exc.errno == errno.EINVAL and pos == 0:
+                    if used_odirect and exc.errno == errno.EINVAL and file_written == 0:
                         os.close(fd)
                         fd = os.open(
                             str(tmp_path),
@@ -684,28 +687,45 @@ def write_layer_expert_file(
                         used_odirect = False
                         continue
                     raise
+                finally:
+                    slice_view.release()
                 if n <= 0:
                     raise OSError(f"short write to {tmp_path}")
                 pos += n
+                file_written += n
 
-        _write_all_aligned(memoryview(header))
+        header_view = memoryview(header)
+        try:
+            _write_all_aligned(header_view)
+        finally:
+            header_view.release()
         streamed_body = 0
         for raw_chunk in chunk_stream:
             mv = memoryview(raw_chunk)
-            clen = len(mv)
-            if clen % PAGE_BYTES != 0:
+            try:
+                clen = len(mv)
+                if clen % PAGE_BYTES != 0:
+                    raise ValueError(
+                        f"chunk length {clen} is not a multiple of {PAGE_BYTES} B"
+                    )
+                if clen > 0:
+                    _write_all_aligned(mv)
+                    streamed_body += clen
+            finally:
                 mv.release()
-                raise ValueError(
-                    f"chunk length {clen} is not a multiple of {PAGE_BYTES} B"
-                )
-            if clen > 0:
-                _write_all_aligned(mv)
-                streamed_body += clen
-            mv.release()
             del raw_chunk
         if streamed_body != expected_body:
             raise ValueError(
                 f"records byte length {streamed_body} != expected {expected_body}"
+            )
+        if file_written != total_write_bytes:
+            raise OSError(
+                f"staged expert pack {tmp_path} wrote {file_written} B != expected {total_write_bytes} B"
+            )
+        staged_size = os.fstat(fd).st_size
+        if staged_size != total_write_bytes:
+            raise OSError(
+                f"staged expert pack {tmp_path} size {staged_size} B != expected {total_write_bytes} B"
             )
         if not used_odirect:
             os.fsync(fd)
@@ -716,6 +736,13 @@ def write_layer_expert_file(
                     posix_fadvise(fd, 0, 0, fadv_dontneed)
         os.close(fd)
         fd = -1
+        ok, reason, _ = read_and_validate_pack_header(
+            tmp_path, meta, checkpoint_key=checkpoint_key
+        )
+        if not ok:
+            raise OSError(
+                f"staged expert pack {tmp_path} failed validation before publish: {reason}"
+            )
         os.replace(tmp_path, target)
         return target
     except Exception:
@@ -730,7 +757,7 @@ def write_layer_expert_file(
             pass
         raise
     finally:
-        del mm_view
+        mm_view.release()
         mm.close()
 
 
@@ -1778,8 +1805,19 @@ class ExpertSlotCache:
         dynamic slots start empty for demand/lookahead streaming."""
         if pack_path is not None:
             self.pack_path = Path(pack_path)
-        if self._disk_ready_event is not None:
-            self._disk_ready_event.wait()
+        ev = self._disk_ready_event
+        if ev is not None:
+            ev.wait()
+            pack_error = getattr(ev, "_pack_error", None)
+            if pack_error:
+                raise RuntimeError(pack_error)
+            if hasattr(ev, "_verified_pack_path"):
+                verified = ev._verified_pack_path
+                if verified is None:
+                    raise RuntimeError(
+                        f"expert pack file {self.pack_path} was not rebuilt or verified"
+                    )
+                self.pack_path = Path(verified)
 
         if self._reader is not None:
             self._mod.close_reader(self._reader)
@@ -1846,8 +1884,19 @@ class ExpertSlotCache:
     def _ensure_reader_open(self) -> None:
         if self._reader is not None:
             return
-        if self._disk_ready_event is not None:
-            self._disk_ready_event.wait()
+        ev = self._disk_ready_event
+        if ev is not None:
+            ev.wait()
+            pack_error = getattr(ev, "_pack_error", None)
+            if pack_error:
+                raise RuntimeError(pack_error)
+            if hasattr(ev, "_verified_pack_path"):
+                verified = ev._verified_pack_path
+                if verified is None:
+                    raise RuntimeError(
+                        f"expert pack file {self.pack_path} was not rebuilt or verified"
+                    )
+                self.pack_path = Path(verified)
         if not self.pack_path.exists():
             raise RuntimeError(
                 f"expert pack file {self.pack_path} is not available for cold-miss streaming"
@@ -2780,9 +2829,22 @@ class ExpertDiskCache:
                         self.background_writes_completed += 1
                     else:
                         self.background_writes_skipped_low_disk += 1
+                if wrote is not None:
+                    done_event._verified_pack_path = Path(wrote)
+                    done_event._pack_error = None
+                else:
+                    done_event._verified_pack_path = None
+                    done_event._pack_error = (
+                        f"expert pack write for {pack_path} skipped due to low disk space; "
+                        "refusing unverified or stale file"
+                    )
             except Exception as exc:
                 with self._lock:
                     self.background_write_errors += 1
+                done_event._verified_pack_path = None
+                done_event._pack_error = (
+                    f"background expert pack write failed for {pack_path}: {exc}"
+                )
                 logger.warning(
                     "Background expert pack write failed for %s: %s",
                     pack_path,
@@ -2807,6 +2869,8 @@ class ExpertDiskCache:
         ``O_DIRECT`` writer thread and return an Event signaled when published."""
         self._ensure_worker()
         done_event = threading.Event()
+        done_event._verified_pack_path = None
+        done_event._pack_error = None
         with self._lock:
             self.background_writes_queued += 1
         self._queue.put(
@@ -2845,6 +2909,8 @@ class ExpertDiskCache:
         background_write: bool,
     ) -> ExpertSlotCache:
         done_event = threading.Event()
+        done_event._verified_pack_path = None
+        done_event._pack_error = None
         cache = ExpertSlotCache(
             meta,
             pack_path,
@@ -2895,19 +2961,34 @@ class ExpertDiskCache:
             )
             cache._disk_ready_event = bg_event
         else:
-            wrote = write_layer_expert_file(
-                pack_path,
-                meta,
-                chunks,
-                checkpoint_key=checkpoint_key,
-                min_free_bytes=self.min_free_bytes,
-                use_o_direct=self.use_o_direct,
-            )
+            try:
+                wrote = write_layer_expert_file(
+                    pack_path,
+                    meta,
+                    chunks,
+                    checkpoint_key=checkpoint_key,
+                    min_free_bytes=self.min_free_bytes,
+                    use_o_direct=self.use_o_direct,
+                )
+            except Exception as exc:
+                done_event._verified_pack_path = None
+                done_event._pack_error = f"expert pack write failed for {pack_path}: {exc}"
+                done_event.set()
+                raise
             with self._lock:
                 if wrote:
                     self.background_writes_completed += 1
                 else:
                     self.background_writes_skipped_low_disk += 1
+            if wrote is not None:
+                done_event._verified_pack_path = Path(wrote)
+                done_event._pack_error = None
+            else:
+                done_event._verified_pack_path = None
+                done_event._pack_error = (
+                    f"expert pack write for {pack_path} skipped due to low disk space; "
+                    "refusing unverified or stale file"
+                )
             done_event.set()
             if wrote and pack_path.exists():
                 cache._ensure_reader_open()
@@ -3150,6 +3231,8 @@ class ExpertDiskCache:
             self._queue.join()
 
         done_event = threading.Event()
+        done_event._verified_pack_path = None
+        done_event._pack_error = None
         view = pool.register_layer(
             meta=meta,
             pack_path=pack_path,
@@ -3204,7 +3287,13 @@ class ExpertDiskCache:
                 del chunk_buf
 
         if not stream_direct:
-            chunks = [bytes(c) for c in _iter_prepared_chunks()]
+            try:
+                chunks = [bytes(c) for c in _iter_prepared_chunks()]
+            except Exception as exc:
+                done_event._verified_pack_path = None
+                done_event._pack_error = f"expert pack preparation failed for {pack_path}: {exc}"
+                done_event.set()
+                raise
             bg_event = self.enqueue_write(
                 pack_path,
                 meta,
@@ -3215,25 +3304,42 @@ class ExpertDiskCache:
         else:
             if self._thread is not None and self._thread.is_alive():
                 self._queue.join()
-            wrote = write_layer_expert_file(
-                pack_path,
-                meta,
-                _iter_prepared_chunks(),
-                checkpoint_key=checkpoint_key,
-                min_free_bytes=self.min_free_bytes,
-                use_o_direct=self.use_o_direct,
-            )
+            try:
+                wrote = write_layer_expert_file(
+                    pack_path,
+                    meta,
+                    _iter_prepared_chunks(),
+                    checkpoint_key=checkpoint_key,
+                    min_free_bytes=self.min_free_bytes,
+                    use_o_direct=self.use_o_direct,
+                )
+            except Exception as exc:
+                done_event._verified_pack_path = None
+                done_event._pack_error = f"expert pack write failed for {pack_path}: {exc}"
+                done_event.set()
+                raise
             with self._lock:
                 if wrote:
                     self.background_writes_completed += 1
                 else:
                     self.background_writes_skipped_low_disk += 1
+            if wrote is not None:
+                done_event._verified_pack_path = Path(wrote)
+                done_event._pack_error = None
+            else:
+                done_event._verified_pack_path = None
+                done_event._pack_error = (
+                    f"expert pack write for {pack_path} skipped due to low disk space; "
+                    "refusing unverified or stale file"
+                )
             done_event.set()
             if wrote and pack_path.exists():
                 if pool._allocated:
                     view._ensure_file_registered()
                 else:
                     view._deferred_open_file = True
+            elif not pool._allocated:
+                view._deferred_open_file = True
         return view
 
     def stats(self) -> dict[str, int]:
@@ -3394,7 +3500,9 @@ class GlobalExpertSlotPool:
             for cb in cbs:
                 cb()
         for v in self.views:
-            if v._deferred_open_file and v.pack_path.exists():
+            if v._deferred_open_file and (
+                v._disk_ready_event is not None or v.pack_path.exists()
+            ):
                 v._deferred_open_file = False
                 v._ensure_file_registered()
             if v._deferred_preload_experts:
@@ -4476,8 +4584,19 @@ class PooledLayerSlotView:
             self.pool.finalize_allocation()
         if self.file_idx >= 0:
             return self.file_idx
-        if self._disk_ready_event is not None:
-            self._disk_ready_event.wait()
+        ev = self._disk_ready_event
+        if ev is not None:
+            ev.wait()
+            pack_error = getattr(ev, "_pack_error", None)
+            if pack_error:
+                raise RuntimeError(pack_error)
+            if hasattr(ev, "_verified_pack_path"):
+                verified = ev._verified_pack_path
+                if verified is None:
+                    raise RuntimeError(
+                        f"expert pack file {self.pack_path} was not rebuilt or verified"
+                    )
+                self.pack_path = Path(verified)
         if not self.pack_path.exists():
             raise RuntimeError(f"expert pack file {self.pack_path} does not exist")
         self.file_idx = int(

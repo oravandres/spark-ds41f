@@ -2108,3 +2108,190 @@ def test_pool_prefill_current_chunk_recency_prevents_cross_layer_ping_pong(
         assert misses_after_chunk2 == misses_after_chunk1
     finally:
         pool.close()
+
+
+def test_late_odirect_einval_never_truncates_or_publishes_partial_pack(
+    tmp_path: Path, monkeypatch
+):
+    import errno
+    import os
+
+    from spark_ds41.expert_slots import read_and_validate_pack_header
+
+    meta = ExpertPackMeta.from_plan(
+        SimpleNamespace(num_experts=2, hidden=128, intermediate=128, block_N=128)
+    )
+    expected_size = PACK_HEADER_BYTES + meta.num_experts * meta.expert_stride
+    chunks = [bytes([b]) * meta.expert_stride for b in (1, 2)]
+    real_open = os.open
+    real_write = os.write
+    fake_direct = 1 << 40
+
+    def _buffered_open(path, flags, mode=0o777):
+        return real_open(path, flags & ~fake_direct, mode)
+
+    monkeypatch.setattr(os, "O_DIRECT", fake_direct, raising=False)
+    monkeypatch.setattr(os, "open", _buffered_open)
+
+    # First-write EINVAL (header, file_written == 0) falls back to buffered and publishes cleanly.
+    for fail_at in (0, 1):
+        calls = 0
+
+        def _write_ok(fd, data, _fail_at=fail_at):
+            nonlocal calls
+            calls += 1
+            if calls == _fail_at:
+                raise OSError(errno.EINVAL, "injected header EINVAL")
+            return real_write(fd, data)
+
+        monkeypatch.setattr(os, "write", _write_ok)
+        target = tmp_path / f"ok_{fail_at}.bin"
+        out = write_layer_expert_file(
+            target, meta, chunks, checkpoint_key="ok", free_bytes_override=32 << 30
+        )
+        assert out == target
+        assert target.stat().st_size == expected_size
+        ok, reason, _ = read_and_validate_pack_header(target, meta, checkpoint_key="ok")
+        assert ok, reason
+        assert list(tmp_path.glob("*.tmp.*")) == []
+
+    # Late EINVAL on body chunks must never truncate or overwrite the prior verified target.
+    for fail_at in (2, 3):
+        target = tmp_path / f"late_{fail_at}.bin"
+        monkeypatch.setattr(os, "write", real_write)
+        write_layer_expert_file(
+            target,
+            meta,
+            chunks,
+            checkpoint_key="prev",
+            use_o_direct=False,
+            free_bytes_override=32 << 30,
+        )
+        prior_bytes = target.read_bytes()
+
+        calls = 0
+
+        def _write_late_fail(fd, data, _fail_at=fail_at):
+            nonlocal calls
+            calls += 1
+            if calls == _fail_at:
+                raise OSError(errno.EINVAL, "injected body EINVAL")
+            return real_write(fd, data)
+
+        monkeypatch.setattr(os, "write", _write_late_fail)
+        with pytest.raises(OSError) as exc_info:
+            write_layer_expert_file(
+                target, meta, chunks, checkpoint_key="new", free_bytes_override=32 << 30
+            )
+        assert exc_info.value.errno == errno.EINVAL
+        assert target.read_bytes() == prior_bytes
+        assert list(tmp_path.glob("*.tmp.*")) == []
+
+
+def test_rejected_stale_pack_not_registered_after_low_disk_skip_then_registers_after_rebuild(
+    tmp_path: Path, monkeypatch
+):
+    import shutil
+
+    from spark_ds41.expert_slots import (
+        GlobalExpertSlotPool,
+        PooledLayerSlotView,
+        read_and_validate_pack_header,
+    )
+
+    meta = ExpertPackMeta.from_plan(
+        SimpleNamespace(num_experts=2, hidden=128, intermediate=128, block_N=128)
+    )
+    chunks = [bytes([b]) * meta.expert_stride for b in (1, 2)]
+    target = tmp_path / "layer_001.bin"
+    write_layer_expert_file(
+        target,
+        meta,
+        chunks,
+        checkpoint_key="old",
+        use_o_direct=False,
+        free_bytes_override=32 << 30,
+    )
+    old_bytes = target.read_bytes()
+
+    registrations: list[str] = []
+
+    pool = object.__new__(GlobalExpertSlotPool)
+    pool.device = SimpleNamespace(type="cpu")
+    pool._allocated = False
+    pool.defer_allocation = True
+    pool._on_allocated_callbacks = []
+    pool.views = []
+    pool._reader = None
+    pool._ensure_allocated = lambda: setattr(pool, "_allocated", True)
+
+    def _register_pool_file(_reader, path, _num_experts):
+        registrations.append(str(path))
+        return len(registrations) - 1
+
+    pool._mod = SimpleNamespace(register_pool_file=_register_pool_file)
+
+    def _register_layer(*, meta, pack_path, disk_ready_event=None, **kw):
+        view = object.__new__(PooledLayerSlotView)
+        view.pool = pool
+        view.num_experts = meta.num_experts
+        view.pack_path = Path(pack_path)
+        view._disk_ready_event = disk_ready_event
+        view._deferred_open_file = False
+        view._deferred_preload_experts = None
+        view.file_idx = -1
+        pool.views.append(view)
+        return view
+
+    pool.register_layer = _register_layer
+
+    disk = ExpertDiskCache(tmp_path, use_o_direct=False)
+    try:
+        # 1. Low disk space skips rebuilding the rejected "old" pack: 0 native registrations,
+        # prior file preserved, both deferred finalize_allocation and direct open fail cleanly.
+        monkeypatch.setattr(
+            shutil, "disk_usage", lambda _p: SimpleNamespace(free=MIN_FREE_DISK_BYTES)
+        )
+        view = disk.build_or_load_pooled_layer(
+            pool,
+            "layer_001",
+            meta,
+            None,
+            None,
+            None,
+            None,
+            None,
+            checkpoint_key="new",
+            initial_experts=None,
+        )
+        assert disk.background_writes_skipped_low_disk == 1
+        assert view._disk_ready_event is not None and view._disk_ready_event.is_set()
+        with pytest.raises(RuntimeError):
+            pool.finalize_allocation()
+        with pytest.raises(RuntimeError):
+            view._ensure_file_registered()
+        assert registrations == []
+        assert target.read_bytes() == old_bytes
+
+        # 2. Async low-disk skip also refuses registration of a stale existing pack.
+        ev_low = disk.enqueue_write(target, meta, chunks, checkpoint_key="new")
+        ev_low.wait(timeout=5.0)
+        view_low = _register_layer(meta=meta, pack_path=target, disk_ready_event=ev_low)
+        with pytest.raises(RuntimeError):
+            view_low._ensure_file_registered()
+        assert registrations == []
+        assert target.read_bytes() == old_bytes
+
+        # 3. Once space is available, a verified rebuild succeeds and registers once.
+        monkeypatch.setattr(
+            shutil, "disk_usage", lambda _p: SimpleNamespace(free=32 << 30)
+        )
+        ev_ok = disk.enqueue_write(target, meta, chunks, checkpoint_key="new")
+        ev_ok.wait(timeout=5.0)
+        view_ok = _register_layer(meta=meta, pack_path=target, disk_ready_event=ev_ok)
+        assert view_ok._ensure_file_registered() == 0
+        assert registrations == [str(target)]
+        ok, reason, _ = read_and_validate_pack_header(target, meta, checkpoint_key="new")
+        assert ok, reason
+    finally:
+        disk.close()
