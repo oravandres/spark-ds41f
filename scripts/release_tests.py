@@ -143,6 +143,15 @@ def load_config(path: Path | str = CONFIG) -> dict[str, dict[str, str]]:
             raise ValueError(f"{path}: deselect {node} has no reason")
         if node.split("::")[0] not in config["gate"] or "::" not in node:
             raise ValueError(f"{path}: deselect {node} is not a test of a gate file")
+    for kind in ("allow_empty", "allow_all_skipped"):
+        entries = config.setdefault(kind, {})
+        if not isinstance(entries, dict):
+            raise ValueError(f"{path}: {kind} must map gate paths to reasons")
+        for key, reason in entries.items():
+            if not isinstance(reason, str) or not reason.strip():
+                raise ValueError(f"{path}: {kind} {key} has no reason")
+            if key not in config["gate"]:
+                raise ValueError(f"{path}: {kind} {key} is not a gate file")
     return config
 
 
@@ -190,6 +199,9 @@ def gate(repo: str, head: str, out: str, config_path: str = str(CONFIG),
     manifest = {"repo": repo, "head": git(repo, "rev-parse", head).strip(),
                 "files": {path: [reason] for path, reason in sorted(config["gate"].items())},
                 "deselect": dict(sorted(config["deselect"].items()))}
+    for kind in ("allow_empty", "allow_all_skipped"):
+        if config.get(kind):
+            manifest[kind] = dict(sorted(config[kind].items()))
     Path(out).write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
     print(f"{len(manifest['files'])} gate files")
     return 0

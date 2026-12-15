@@ -42,7 +42,8 @@ and canonical `vllm/tests/` for every stack and patched-seam module.
 `config/release-tests.json` classifies each one, with its reason:
 
 - **gate**: exact paths (`packages/spark_ds41/tests/...` and `tests/...`). The release runs them
-  and every test must pass or skip.
+  and every test must pass or skip; a gated file that collects zero tests or skips every test
+  fails unless approved with an explicit reason in `allow_empty` or `allow_all_skipped`.
 - **periodic**: worth running, not gating (none yet).
 - **excluded**: paths or globs, with the reason: a model or path this deployment does not serve
   (other models' DSpark/DFlash, DeepSeek V4, GLM, Kimi, Qwen), a retired kernel path production does not
@@ -68,8 +69,9 @@ first run by r6u).
 image, `release_test_runner.py` runs `vllm/tests/` chunks from `/opt/spark-ds41f/candidate/vllm`
 and `packages/spark_ds41/tests/` chunks from `/opt/spark-ds41f/candidate/spark_ds41` with per-chunk
 and per-file timeouts, strips and restores the `packages/spark_ds41/` prefix on `--deselect` and
-JUnit outcomes, writes `/c/release-tests/<label>/results.jsonl` and JUnit XML, and ends with a
-pytest-style summary for the lab's exit verdict.
+JUnit outcomes, writes `/c/release-tests/<label>/results.jsonl` (including skip reasons and, with
+`--baseline`, a `skip_delta.json` comparison) and JUnit XML, and ends with a pytest-style summary
+for the lab's exit verdict.
 
 ### Environment contract
 

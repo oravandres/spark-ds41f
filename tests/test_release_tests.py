@@ -63,6 +63,19 @@ class SelectionTest(unittest.TestCase):
         self.assertTrue(any(p.startswith("packages/spark_ds41/tests/") for p in pkg_files))
         self.assertIn("packages/spark_ds41/tests/test_weightless.py", pkg_files)
 
+    def test_live_config_classifies_all_package_tests_and_has_no_missing_package_entries(self):
+        config = release_tests.load_config()
+        pkg_files = set(release_tests.package_test_files())
+        unclassified = [p for p in sorted(pkg_files) if not release_tests.classify(p, config)]
+        ambiguous = [p for p in sorted(pkg_files) if len(release_tests.classify(p, config)) > 1]
+        missing = [
+            p for p in sorted(config["gate"])
+            if p.startswith("packages/spark_ds41/tests/") and p not in pkg_files
+        ]
+        self.assertEqual(unclassified, [], f"unclassified package tests: {unclassified}")
+        self.assertEqual(ambiguous, [], f"ambiguous package tests: {ambiguous}")
+        self.assertEqual(missing, [], f"missing package gate entries: {missing}")
+
 
 class ClassificationTest(unittest.TestCase):
     CONFIG = {
@@ -92,7 +105,15 @@ class ClassificationTest(unittest.TestCase):
                            {"gate": {"tests/a.py": "x"}, "periodic": {}, "excluded": {},
                             "deselect": {"tests/b.py::test_x": "not a gate file"}},
                            {"gate": {"tests/a.py": "x"}, "periodic": {}, "excluded": {},
-                            "deselect": {"tests/a.py": "a whole file"}}):
+                            "deselect": {"tests/a.py": "a whole file"}},
+                           {"gate": {"tests/a.py": "x"}, "periodic": {}, "excluded": {},
+                            "allow_empty": {"tests/b.py": "not a gate file"}},
+                           {"gate": {"tests/a.py": "x"}, "periodic": {}, "excluded": {},
+                            "allow_empty": {"tests/a.py": "   "}},
+                           {"gate": {"tests/a.py": "x"}, "periodic": {}, "excluded": {},
+                            "allow_all_skipped": {"tests/b.py": "not a gate file"}},
+                           {"gate": {"tests/a.py": "x"}, "periodic": {}, "excluded": {},
+                            "allow_all_skipped": {"tests/a.py": ""}}):
                 path.write_text(__import__("json").dumps(broken))
                 with self.assertRaises(ValueError):
                     release_tests.load_config(path)
@@ -243,8 +264,200 @@ class RunnerReportTest(unittest.TestCase):
         summary = runner.summarize("tests/test_a.py", found["tests/test_a.py"], 1.5)
         self.assertEqual((summary["status"], summary["passed"], summary["failed"]), ("fail", 1, 1))
         self.assertEqual(summary["failures"][0]["message"], "AssertionError: no")
-        self.assertEqual(runner.summarize("tests/test_b.py", found["tests/test_b.py"], 0)["status"], "ok")
+        all_skip = runner.summarize("tests/test_b.py", found["tests/test_b.py"], 0)
+        self.assertEqual(all_skip["status"], "all skipped")
+        self.assertEqual(all_skip["skips"], [{"id": "tests/test_b.py::test_skip", "message": "needs 2 GPUs"}])
+        approved_skip = runner.summarize(
+            "tests/test_b.py", found["tests/test_b.py"], 0, allow_all_skipped="multi-GPU only"
+        )
+        self.assertEqual(approved_skip["status"], "ok")
+        self.assertEqual(approved_skip["allow_reason"], "multi-GPU only")
         self.assertEqual(found["tests/test_c.py"][0]["outcome"], "error")
+
+    def test_outcomes_resolves_class_based_xunit1_and_package_prefix(self):
+        xml = """<testsuites><testsuite>
+          <testcase classname="tests.v1.test_alpha.TestSuite" name="test_ok" time="0.2"/>
+          <testcase classname="tests.v1.test_alpha.TestSuite.Nested" name="test_bad" time="0.3">
+            <failure message="AssertionError: boom">trace</failure></testcase>
+          <testcase classname="tests.v1.test_pkg.TestPkg" name="test_skip" time="0.1">
+            <skipped message="needs Hugging Face gpt2 (offline)"/></testcase>
+        </testsuite></testsuites>"""
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "xunit.xml"
+            report.write_text(xml)
+            vllm_found = runner.outcomes(report, expected=["tests/v1/test_alpha.py"])
+            pkg_found = runner.outcomes(
+                report,
+                prefix="packages/spark_ds41/",
+                expected=["packages/spark_ds41/tests/v1/test_pkg.py"],
+            )
+        self.assertEqual([c["outcome"] for c in vllm_found["tests/v1/test_alpha.py"]], ["passed", "failed"])
+        self.assertEqual(
+            vllm_found["tests/v1/test_alpha.py"][1]["id"],
+            "tests/v1/test_alpha.py::TestSuite.Nested::test_bad",
+        )
+        pkg_cases = pkg_found["packages/spark_ds41/tests/v1/test_pkg.py"]
+        self.assertEqual(len(pkg_cases), 1)
+        self.assertEqual(pkg_cases[0]["outcome"], "skipped")
+        self.assertEqual(pkg_cases[0]["message"], "needs Hugging Face gpt2 (offline)")
+
+    def _run_main_with_fake_pytest(self, manifest_data: dict, files_on_disk: list[str], fake_pytest,
+                                   extra_args: tuple[str, ...] = ()):
+        import contextlib
+        import io
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for rel in files_on_disk:
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("# stub\n")
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps(manifest_data))
+            out = root / "out"
+            buf = io.StringIO()
+            old_cwd = os.getcwd()
+            old_basetemp = runner.BASETEMP
+            old_cand = runner.CANDIDATE_PKG_ROOT
+            try:
+                os.chdir(root)
+                runner.BASETEMP = str(root / "basetemp")
+                runner.CANDIDATE_PKG_ROOT = root / "nonexistent-candidate-pkg"
+                with mock.patch.object(runner, "pytest", side_effect=fake_pytest), contextlib.redirect_stdout(buf):
+                    code = runner.main(str(manifest), str(out), *extra_args)
+                records = [json.loads(line) for line in (out / "results.jsonl").read_text().splitlines() if line]
+                delta_path = out / "skip_delta.json"
+                delta = json.loads(delta_path.read_text()) if delta_path.exists() else None
+            finally:
+                os.chdir(old_cwd)
+                runner.BASETEMP = old_basetemp
+                runner.CANDIDATE_PKG_ROOT = old_cand
+            return code, records, buf.getvalue(), delta
+
+    def test_main_fails_on_empty_file_and_allows_explicit_reason(self):
+        def fake_pytest(paths, out: Path, tag: str, timeout: int, cwd=None, prefix=""):
+            report = out / f"{tag}.xml"
+            report.write_text(
+                '<testsuites><testsuite>'
+                '<testcase classname="tests.test_ok" name="test_one" time="0.1"/>'
+                '</testsuite></testsuites>'
+            )
+            return 0, report, 0.1, ""
+
+        files = ["tests/test_ok.py", "tests/test_empty.py"]
+        code, records, stdout, _ = self._run_main_with_fake_pytest({"files": files}, files, fake_pytest)
+        self.assertEqual(code, 1)
+        by_file = {r["file"]: r for r in records}
+        self.assertEqual(by_file["tests/test_ok.py"]["status"], "ok")
+        self.assertEqual(by_file["tests/test_empty.py"]["status"], "no tests")
+        self.assertIn("ERROR tests/test_empty.py - no tests", stdout)
+
+        code_ok, records_ok, _, _ = self._run_main_with_fake_pytest(
+            {"files": files, "allow_empty": {"tests/test_empty.py": "guarded for future target"}},
+            files,
+            fake_pytest,
+        )
+        self.assertEqual(code_ok, 0)
+        by_file_ok = {r["file"]: r for r in records_ok}
+        self.assertEqual(by_file_ok["tests/test_empty.py"]["status"], "ok")
+        self.assertEqual(by_file_ok["tests/test_empty.py"]["allow_reason"], "guarded for future target")
+
+    def test_main_retains_class_failure_unmatched_error_and_unreported_nonzero_exit(self):
+        def fake_class_and_conftest(paths, out: Path, tag: str, timeout: int, cwd=None, prefix=""):
+            report = out / f"{tag}.xml"
+            report.write_text(
+                '<testsuites><testsuite>'
+                '<testcase classname="tests.test_cls.TestC" name="test_bad" time="0.1">'
+                '<failure message="AssertionError: bad">tb</failure></testcase>'
+                '<testcase classname="tests.conftest" name="session_setup" time="0.0">'
+                '<error message="RuntimeError: conftest exploded">tb</error></testcase>'
+                '</testsuite></testsuites>'
+            )
+            return 1, report, 0.1, "failed"
+
+        code, records, stdout, _ = self._run_main_with_fake_pytest(
+            {"files": ["tests/test_cls.py"]},
+            ["tests/test_cls.py"],
+            fake_class_and_conftest,
+        )
+        self.assertEqual(code, 1)
+        by_file = {r["file"]: r for r in records}
+        self.assertEqual(by_file["tests/test_cls.py"]["status"], "fail")
+        self.assertEqual(by_file["tests/test_cls.py"]["failed"], 1)
+        self.assertEqual(by_file["tests/conftest.py"]["status"], "fail")
+        self.assertEqual(by_file["tests/conftest.py"]["error"], 1)
+        self.assertIn("ERROR tests/conftest.py::session_setup", stdout)
+
+        def fake_silent_exit_one(paths, out: Path, tag: str, timeout: int, cwd=None, prefix=""):
+            report = out / f"{tag}.xml"
+            report.write_text(
+                '<testsuites><testsuite>'
+                '<testcase classname="tests.test_ok" name="test_pass" time="0.1"/>'
+                '</testsuite></testsuites>'
+            )
+            return 1, report, 0.1, "internal pytest error"
+
+        code2, records2, stdout2, _ = self._run_main_with_fake_pytest(
+            {"files": ["tests/test_ok.py"]},
+            ["tests/test_ok.py"],
+            fake_silent_exit_one,
+        )
+        self.assertEqual(code2, 1)
+        self.assertNotEqual(records2[0]["status"], "ok")
+        self.assertIn("ERROR tests/test_ok.py", stdout2)
+
+    def test_main_enforces_all_skipped_and_reports_skip_delta(self):
+        def fake_mixed_and_all_skip(paths, out: Path, tag: str, timeout: int, cwd=None, prefix=""):
+            report = out / f"{tag}.xml"
+            report.write_text(
+                '<testsuites><testsuite>'
+                '<testcase classname="tests.test_mixed" name="test_run" time="0.1"/>'
+                '<testcase classname="tests.test_mixed" name="test_off" time="0.0">'
+                '<skipped message="needs Hugging Face gpt2 (offline)"/></testcase>'
+                '<testcase classname="tests.test_gone" name="test_only" time="0.0">'
+                '<skipped message="missing dep"/></testcase>'
+                '</testsuite></testsuites>'
+            )
+            return 0, report, 0.1, ""
+
+        files = ["tests/test_mixed.py", "tests/test_gone.py"]
+        code, records, stdout, _ = self._run_main_with_fake_pytest({"files": files}, files, fake_mixed_and_all_skip)
+        self.assertEqual(code, 1)
+        by_file = {r["file"]: r for r in records}
+        self.assertEqual(by_file["tests/test_mixed.py"]["status"], "ok")
+        self.assertEqual(
+            by_file["tests/test_mixed.py"]["skips"],
+            [{"id": "tests/test_mixed.py::test_off", "message": "needs Hugging Face gpt2 (offline)"}],
+        )
+        self.assertEqual(by_file["tests/test_gone.py"]["status"], "all skipped")
+        self.assertIn("ERROR tests/test_gone.py - all skipped", stdout)
+
+        with tempfile.TemporaryDirectory() as base_dir:
+            baseline = Path(base_dir) / "baseline.jsonl"
+            baseline.write_text(
+                json.dumps({
+                    "file": "tests/test_mixed.py", "status": "ok", "seconds": 0.1,
+                    "passed": 1, "failed": 0, "error": 0, "skipped": 1, "failures": [],
+                    "skips": [{"id": "tests/test_mixed.py::test_off", "message": "needs Hugging Face gpt2 (offline)"}],
+                }) + "\n" +
+                json.dumps({
+                    "file": "tests/test_gone.py", "status": "ok", "seconds": 0.2,
+                    "passed": 1, "failed": 0, "error": 0, "skipped": 0, "failures": [], "skips": [],
+                }) + "\n"
+            )
+            code_approved, _, stdout_approved, delta = self._run_main_with_fake_pytest(
+                {"files": files, "allow_all_skipped": {"tests/test_gone.py": "temporary hardware skip"}},
+                files,
+                fake_mixed_and_all_skip,
+                extra_args=("--baseline", str(baseline)),
+            )
+        self.assertEqual(code_approved, 0)
+        self.assertIsNotNone(delta)
+        self.assertEqual(delta["total_delta"], 1)
+        self.assertEqual(delta["new_all_skipped"], ["tests/test_gone.py"])
+        self.assertIn("tests/test_gone.py", delta["added_skips"])
+        self.assertIn("skip delta", stdout_approved.lower())
 
 
 if __name__ == "__main__":
