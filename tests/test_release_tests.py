@@ -2,8 +2,10 @@
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -18,22 +20,40 @@ def load(name: str, path: Path):
     return module
 
 
+def load_with_pytest_stub(name: str, path: Path):
+    """Load a pytest plugin with a scoped stub when pytest is absent or lacks hookimpl."""
+    had_pytest = "pytest" in sys.modules
+    previous = sys.modules.get("pytest")
+    needs_stub = not had_pytest or not callable(getattr(previous, "hookimpl", None))
+    if needs_stub:
+        stub = type(sys)("pytest")
+        stub.hookimpl = lambda **kwargs: (lambda function: function)
+        sys.modules["pytest"] = stub
+    try:
+        return load(name, path)
+    finally:
+        if needs_stub:
+            if had_pytest:
+                sys.modules["pytest"] = previous
+            else:
+                sys.modules.pop("pytest", None)
+
+
 release_tests = load("release_tests", ROOT / "scripts/release_tests.py")
 # The plugin imports pytest only for its hook decorator; the matching rule is plain Python.
-sys.modules.setdefault("pytest", type(sys)("pytest"))
-sys.modules["pytest"].hookimpl = getattr(sys.modules["pytest"], "hookimpl",
-                                         lambda **kwargs: (lambda function: function))
-offline_skip = load("offline_skip", ROOT / "scripts/release_tests/offline_skip.py")
+offline_skip = load_with_pytest_stub("offline_skip", ROOT / "scripts/release_tests/offline_skip.py")
 runner = load("release_test_runner", ROOT / "scripts/release_tests/release_test_runner.py")
 # deepseek_models installs its hub cache when imported; a missing checkpoint leaves this
 # process's environment alone, so the tests call its functions directly.
 _named = os.environ.get("DS41F_SNAPSHOT")
 os.environ["DS41F_SNAPSHOT"] = "/nonexistent/ds41f-snapshot"
-deepseek_models = load("deepseek_models", ROOT / "scripts/release_tests/deepseek_models.py")
-if _named is None:
-    del os.environ["DS41F_SNAPSHOT"]
-else:
-    os.environ["DS41F_SNAPSHOT"] = _named
+try:
+    deepseek_models = load("deepseek_models", ROOT / "scripts/release_tests/deepseek_models.py")
+finally:
+    if _named is None:
+        os.environ.pop("DS41F_SNAPSHOT", None)
+    else:
+        os.environ["DS41F_SNAPSHOT"] = _named
 
 
 class SelectionTest(unittest.TestCase):
@@ -245,6 +265,100 @@ class RunnerReportTest(unittest.TestCase):
         self.assertEqual(summary["failures"][0]["message"], "AssertionError: no")
         self.assertEqual(runner.summarize("tests/test_b.py", found["tests/test_b.py"], 0)["status"], "ok")
         self.assertEqual(found["tests/test_c.py"][0]["outcome"], "error")
+
+
+class PytestStubIsolationTest(unittest.TestCase):
+    def _run_probe(self, code: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT)
+        return subprocess.run(
+            [sys.executable, "-c", textwrap.dedent(code)],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def test_import_without_pytest_does_not_leave_stub_in_sys_modules(self):
+        result = self._run_probe("""
+            import importlib.abc, sys
+
+            class BlockPytest(importlib.abc.MetaPathFinder):
+                def find_spec(self, fullname, path, target=None):
+                    if fullname == "pytest" or fullname.startswith("pytest."):
+                        raise ModuleNotFoundError("No module named 'pytest'")
+                    return None
+
+            sys.modules.pop("pytest", None)
+            sys.meta_path.insert(0, BlockPytest())
+            import tests.test_release_tests as mod
+            assert "pytest" not in sys.modules, f"leaked pytest stub: {sys.modules.get('pytest')!r}"
+            assert mod.offline_skip.missing_resource("ModuleNotFoundError: No module named 'ray'") == (
+                "ray (not in the serving image)"
+            )
+            try:
+                import pytest  # noqa: F401
+            except ModuleNotFoundError:
+                pass
+            else:
+                raise AssertionError("later import pytest resolved a stub")
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_import_before_real_pytest_preserves_later_real_import(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "pytest.py").write_text(
+                "REAL_PYTEST = True\n"
+                "def hookimpl(**kwargs):\n"
+                "    return lambda fn: fn\n",
+                encoding="utf-8",
+            )
+            result = self._run_probe(f"""
+                import sys
+                sys.modules.pop("pytest", None)
+                sys.path.insert(0, {directory!r})
+                import tests.test_release_tests as mod
+                import pytest
+                assert getattr(pytest, "REAL_PYTEST", False), f"shadowed real pytest: {{pytest!r}}"
+                assert mod.offline_skip.missing_resource("ModuleNotFoundError: No module named 'ray'") == (
+                    "ray (not in the serving image)"
+                )
+            """)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_preloaded_pytest_module_is_preserved_without_mutation(self):
+        result = self._run_probe("""
+            import sys, types
+            sentinel = types.ModuleType("pytest")
+            sentinel.marker = "bare"
+            sys.modules["pytest"] = sentinel
+            import tests.test_release_tests as mod
+            assert sys.modules["pytest"] is sentinel
+            assert not hasattr(sentinel, "hookimpl"), "preloaded pytest module was mutated"
+            assert mod.offline_skip.missing_resource("ModuleNotFoundError: No module named 'ray'") == (
+                "ray (not in the serving image)"
+            )
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_preloaded_pytest_with_hookimpl_is_preserved_and_used(self):
+        result = self._run_probe("""
+            import sys, types
+            calls = []
+            real_like = types.ModuleType("pytest")
+            def hookimpl(**kwargs):
+                calls.append(kwargs)
+                return lambda fn: fn
+            real_like.hookimpl = hookimpl
+            sys.modules["pytest"] = real_like
+            import tests.test_release_tests as mod
+            assert sys.modules["pytest"] is real_like
+            assert sys.modules["pytest"].hookimpl is hookimpl
+            assert calls, "preloaded pytest.hookimpl was bypassed"
+            assert mod.offline_skip.missing_resource("ModuleNotFoundError: No module named 'ray'") == (
+                "ray (not in the serving image)"
+            )
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
 
 if __name__ == "__main__":

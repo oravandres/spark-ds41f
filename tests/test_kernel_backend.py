@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import tokenize
+import tomllib
 import unittest
 from unittest import mock
 
@@ -404,6 +406,66 @@ class TestModuleEntrypointOrderTest(unittest.TestCase):
                     [len(tree.body) - 1],
                     f"{path.name} must have a single `if __name__ == '__main__':` guard at EOF",
                 )
+
+
+class HostPythonFloorTest(unittest.TestCase):
+    @staticmethod
+    def _py311_syntax_issues(path: Path) -> list[str]:
+        source = path.read_text(encoding="utf-8")
+        try:
+            ast.parse(source, filename=str(path), feature_version=(3, 11))
+        except SyntaxError as exc:
+            return [f"line {exc.lineno}: {exc.msg}"]
+        if not hasattr(tokenize, "FSTRING_START"):
+            return []
+        issues: list[str] = []
+        # PEP 701 (Python 3.12+) relaxed f-string lexing in ways ast.parse(..., feature_version=(3, 11))
+        # does not reject; track active f-string delimiters and expression depth to catch them on 3.12+.
+        stack: list[list] = []
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            ttype, tstr, (lineno, _), _, _ = tok
+            enclosing = stack if ttype != tokenize.FSTRING_END else stack[:-1]
+            for outer_quote, expr_depth in enclosing:
+                if expr_depth <= 0:
+                    continue
+                if ttype == tokenize.COMMENT:
+                    issues.append(f"line {lineno}: comment inside f-string expression")
+                    break
+                if outer_quote in tstr:
+                    issues.append(f"line {lineno}: {outer_quote!r} inside f-string expression")
+                    break
+                if "\\" in tstr:
+                    issues.append(f"line {lineno}: backslash inside f-string expression")
+                    break
+            if ttype == tokenize.FSTRING_START:
+                quote_index = 0
+                while quote_index < len(tstr) and tstr[quote_index] not in ("'", '"'):
+                    quote_index += 1
+                stack.append([tstr[quote_index:], 0])
+            elif ttype == tokenize.FSTRING_END:
+                if stack:
+                    stack.pop()
+            elif stack:
+                if ttype == tokenize.OP and tstr == "{":
+                    stack[-1][1] += 1
+                elif ttype == tokenize.OP and tstr == "}":
+                    stack[-1][1] = max(0, stack[-1][1] - 1)
+        return issues
+
+    def test_host_python_files_honor_declared_311_floor(self):
+        root_meta = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        pkg_meta = tomllib.loads((ROOT / "packages/spark_ds41/pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(root_meta["project"]["requires-python"], ">=3.11")
+        self.assertEqual(pkg_meta["project"]["requires-python"], ">=3.12")
+        host_files = [ROOT / "bin/spark"]
+        for directory in ("spark_ds41f", "scripts", "tests"):
+            host_files.extend(sorted((ROOT / directory).rglob("*.py")))
+        failures = {
+            path.relative_to(ROOT).as_posix(): issues
+            for path in host_files
+            if (issues := self._py311_syntax_issues(path))
+        }
+        self.assertEqual(failures, {})
 
 
 if __name__ == "__main__":

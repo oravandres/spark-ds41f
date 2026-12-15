@@ -1992,6 +1992,7 @@ def cache_clear_script(cluster: dict, directory: dict) -> str:
     serving container runs on the node. The container writes the caches as root, and
     closes some to everyone else: what the SSH user cannot enter or remove goes through
     `sudo -n`."""
+    summary_command = shlex.quote(f'cd -- "$1" && {CACHE_SUMMARY}')
     return "\n".join([
         "set -u",
         f"dir={shlex.quote(directory['host'])}",
@@ -2006,7 +2007,7 @@ def cache_clear_script(cluster: dict, directory: dict) -> str:
         "{ echo \"cannot enter $dir\" >&2; exit 4; }",
         "case \"$real\" in \"$root\"/*/*) ;; "
         "*) echo \"$dir resolves to $real, not a cache directory of $root\" >&2; exit 4 ;; esac",
-        f"summary=$($as_root sh -c {shlex.quote(f'cd -- "$1" && {CACHE_SUMMARY}')} sh \"$real\")",
+        f"summary=$($as_root sh -c {summary_command} sh \"$real\")",
         "$as_root find \"$real\" -mindepth 1 -delete 2>/dev/null",
         "if [ -n \"$($as_root find \"$real\" -mindepth 1 -print -quit 2>/dev/null)\" ]; then "
         "sudo -n find \"$real\" -mindepth 1 -delete || "
