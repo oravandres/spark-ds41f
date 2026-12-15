@@ -386,6 +386,27 @@ class TileLangProfileLabelTest(unittest.TestCase):
             with self.subTest(profile=relative):
                 self.assertEqual(kernel_backend.source_problems(data, lock, manifest), [])
 
+    def test_multi_root_tilelang_cache_validates_every_root_under_cache(self):
+        cluster = spark.read_cluster("config/cluster.json", "tp4-ring")
+        ok = json.loads(json.dumps(cluster))
+        ok["environment"]["TILELANG_CACHE_DIR"] = "/cache/spark-ds41f/tl-rw:/cache/spark-ds41f/tl-ro"
+        self.assertEqual(kernel_backend.problems(ok), [])
+
+        for bad_val in (
+            "/cache/spark-ds41f/tl-rw:/tmp/outside",
+            "/cache/spark-ds41f/tl-rw:",
+            "/cache/spark-ds41f/tl-rw::/cache/spark-ds41f/tl-ro",
+            "/cache/spark-ds41f/tl-rw:/cache/../etc",
+        ):
+            with self.subTest(value=bad_val):
+                bad = json.loads(json.dumps(cluster))
+                bad["environment"]["TILELANG_CACHE_DIR"] = bad_val
+                problems = kernel_backend.problems(bad)
+                self.assertTrue(
+                    any("TILELANG_CACHE_DIR" in p for p in problems),
+                    f"expected TILELANG_CACHE_DIR error for {bad_val!r}, got {problems}",
+                )
+
 
 class TestModuleEntrypointOrderTest(unittest.TestCase):
     def test_every_test_module_keeps_unittest_main_at_the_end(self):

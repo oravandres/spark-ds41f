@@ -177,11 +177,20 @@ _L2_PREFETCH_DEFAULT_MB = (
 )
 _ROCE_MAX_COLLECTIVE_BY_SHAPE = {
     "tp4-ring": "2097152",
-    "tp3-triangle": "4194304",
-    "tp3-switched": "4194304",
-    "tp3-triangle-4k": "4194304",
+    "pp2-tp2-ring": "2097152",
     "tp2-direct": "4194304",
     "tp2-switched": "4194304",
+    "tp3-triangle": "4194304",
+    "tp3-triangle-4k": "4194304",
+    "tp3-switched": "4194304",
+    "tp4-switched": "4194304",
+    "tp5-switched": "4194304",
+    "tp6-switched": "4194304",
+    "tp7-switched": "4194304",
+    "tp8-switched": "4194304",
+    "pp2-tp2-switched": "4194304",
+    "pp2-tp3-switched": "4194304",
+    "pp2-tp4-switched": "4194304",
 }
 _RENDERED_ENV_KEYS = frozenset((
     "GLOO_SOCKET_IFNAME",
@@ -233,6 +242,8 @@ def _overlay_has_sane_l2_defaults(cluster: dict) -> bool:
 def _expected_wo_band(shape: str | None) -> str | None:
     if not isinstance(shape, str) or not shape:
         return None
+    if re.match(r"^pp\d+-tp\d+(?:-|$)", shape):
+        return "17-32=10"
     if re.match(r"^tp[1-3](?:-|$)", shape):
         return "17-32=12"
     if re.match(r"^tp[4-8](?:-|$)", shape):
@@ -323,11 +334,13 @@ def _comparable_serve_args(args: list, *, checked_l2_keys: frozenset[str] = froz
 
 def qualified_recipe_problems(cluster: dict, nodes: dict, upstreams: dict) -> list[str]:
     """Warn when a cluster configuration drifts from its stack's qualified settings."""
-    if len(nodes.get("nodes", [])) <= 1:
+    shape_str = _cluster_shape(cluster)
+    if len(nodes.get("nodes", [])) <= 1 and not (
+        shape_str == "tp1" and ("l2_prefetch" in cluster or cluster.get("shape") == "tp1")
+    ):
         return []
 
     warnings: list[str] = []
-    shape_str = _cluster_shape(cluster)
     stem = _SHAPE_TO_PROFILE_STEM.get(shape_str, shape_str) if shape_str else None
     env = cluster.get("environment", {})
     checked_keys: set[str] = set()
@@ -448,6 +461,21 @@ def qualified_recipe_problems(cluster: dict, nodes: dict, upstreams: dict) -> li
 
 
 CONTAINER_KEYS = frozenset(("name", "image", "expected_labels", "docker_run_args", "mounts"))
+HOST_KEYS = frozenset((
+    "home",
+    "kernel",
+    "kernel_policy",
+    "fan_control",
+    "defragment_before_start",
+    "display_carveout_weights",
+    "roce_aux_efficiency_cores",
+    "memguard_gib",
+    "memguard_warn_gib",
+    "memguard_interval_seconds",
+    "startup_memguard_gib",
+    "startup_memguard_interval_seconds",
+    "startup_memguard_wait_seconds",
+))
 
 
 def site_environment_problems(cluster: dict, nodes: dict, settings: dict) -> list[str]:
@@ -513,6 +541,10 @@ def local_doctor(cluster: dict, nodes: dict, upstreams: dict) -> list[str]:
             "files are mounted through container.mounts, as [source, target, mode]"
         )
     host = cluster.get("host", {})
+    for key in sorted(set(host) - HOST_KEYS):
+        problems.append(
+            f"host.{key} is not a host setting (known: {', '.join(sorted(HOST_KEYS))})"
+        )
     for key in (
         "memguard_gib",
         "startup_memguard_gib",
@@ -2256,12 +2288,6 @@ def download_pinned_artifacts(cluster: dict, nodes: dict) -> list[str]:
 
 def command_doctor(args: argparse.Namespace) -> int:
     _, canonical = cluster_config_path(args)
-    if (
-        getattr(args, "cluster_config", None) is None
-        and not (ROOT / "config/nodes-ring4.local.json").is_file()
-        and (ROOT / "config/switched.local.json").is_file()
-    ):
-        canonical = "config/switched.local.json"
     cluster, nodes, upstreams = configuration(args)
     if getattr(args, "fragmentation_commands", False):
         for finding in weight_fragmentation_findings(cluster, nodes, commands=True):

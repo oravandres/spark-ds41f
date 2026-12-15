@@ -595,6 +595,24 @@ class ClearTest(unittest.TestCase):
         self.assertEqual(len(bad_refused), 1)
         self.assertIn("empty segments", bad_refused[0])
 
+    def test_multi_root_tilelang_cache_deduplicates_normalized_paths_and_lab_jit_dirs(self) -> None:
+        from spark_ds41f import lab
+
+        # Equivalent paths (/cache/a/write vs /cache/a/write/) resolve once and stay writable.
+        dup = cluster({"TILELANG_CACHE_DIR": "/cache/a/write:/cache/a/write/:/cache/a/shared-ro"})
+        found, unset, refused = spark.profile_caches(dup, {"tilelang": spark.JIT_CACHES["tilelang"]})
+        self.assertEqual((unset, refused), ([], []))
+        self.assertEqual([d["container"] for d in found], ["/cache/a/write", "/cache/a/shared-ro"])
+        self.assertFalse(found[0].get("read_only", False))
+        self.assertTrue(found[1].get("read_only", False))
+
+        # lab.jit_cache_dirs splits multi-root TILELANG_CACHE_DIR and resolves each host dir once.
+        jit_dirs = lab.jit_cache_dirs(dup)
+        self.assertEqual(
+            jit_dirs,
+            ["/h/r/cache/a/write", "/h/r/cache/a/shared-ro"],
+        )
+
 
 class ParserTest(unittest.TestCase):
     def test_the_commands_are_wired(self) -> None:

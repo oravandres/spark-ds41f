@@ -1868,5 +1868,104 @@ class ArtifactDownloadTest(unittest.TestCase):
         self.assertNotIn("spark-ds41f:candidate-82 hf download", captured_scripts[0])
 
 
+class AllShapesHostAndDriftValidationTest(unittest.TestCase):
+    def _nodes_for(self, cluster: dict) -> dict:
+        example = spark.NODE_MAP_EXAMPLES[cluster["nodes_config"]]
+        return spark.read_json(example)
+
+    def test_all_16_shapes_validate_host_keys_roce_caps_wo_bands_and_tp1(self) -> None:
+        import copy
+
+        prod = spark.read_json("config/cluster.json")
+        prod_lock = spark.read_json("upstreams.lock.json")
+        self.assertEqual(len(prod["shapes"]), 16)
+
+        for shape in sorted(prod["shapes"]):
+            with self.subTest(shape=shape):
+                cluster = spark.read_cluster("config/cluster.json", shape)
+                nodes = self._nodes_for(cluster)
+                cluster["distributed"]["master_addr"] = nodes["nodes"][0]["management_ip"]
+                with mock.patch.object(spark, "tracked_secret_problems", return_value=[]):
+                    findings = spark.local_doctor(cluster, nodes, prod_lock)
+                errors, warnings = spark.split_findings(findings)
+                self.assertEqual(errors, [], f"{shape}: unexpected errors {errors}")
+                self.assertEqual(warnings, [], f"{shape}: unexpected warnings {warnings}")
+
+        # Misspelled host guard field must fail local_doctor instead of silently passing.
+        typo = copy.deepcopy(spark.read_cluster("config/cluster.json", "tp4-ring"))
+        typo_nodes = self._nodes_for(typo)
+        typo["distributed"]["master_addr"] = typo_nodes["nodes"][0]["management_ip"]
+        typo["host"]["memguard_gb"] = 12
+        with mock.patch.object(spark, "tracked_secret_problems", return_value=[]):
+            errors, _ = spark.split_findings(spark.local_doctor(typo, typo_nodes, prod_lock))
+        self.assertTrue(any("host.memguard_gb" in e for e in errors), errors)
+
+        # Wrong inherited RoCE cap on switched/PP shapes (previously missing from _ROCE_MAX_COLLECTIVE_BY_SHAPE)
+        # and wrong WO band on PP shapes and TP1 must be flagged.
+        for shape, wrong_cap, expected_cap in (
+            ("tp4-switched", "2097152", "4194304"),
+            ("tp8-switched", "2097152", "4194304"),
+            ("pp2-tp2-ring", "4194304", "2097152"),
+            ("pp2-tp4-switched", "2097152", "4194304"),
+        ):
+            with self.subTest(roce_shape=shape):
+                bad = copy.deepcopy(spark.read_cluster("config/cluster.json", shape))
+                bad["environment"]["SPARKNET_ROCE_MAX_COLLECTIVE_BYTES"] = wrong_cap
+                warnings = spark.qualified_recipe_problems(bad, self._nodes_for(bad), prod_lock)
+                self.assertTrue(
+                    any(
+                        f"SPARKNET_ROCE_MAX_COLLECTIVE_BYTES={wrong_cap!r}, expected qualified {expected_cap!r}" in w
+                        for w in warnings
+                    ),
+                    f"{shape}: expected RoCE cutoff warning, got {warnings}",
+                )
+
+        # PP2 WO bands and TP1 WO bands are checked independently.
+        for shape, bad_band, expected_band in (
+            ("pp2-tp2-ring", "17-32=12", "17-32=10"),
+            ("pp2-tp4-switched", "17-32=12", "17-32=10"),
+            ("tp1", "17-32=10", "17-32=12"),
+        ):
+            with self.subTest(wo_shape=shape):
+                bad = spark.cluster_recipe.overlay(
+                    {"extends": {}, "set": {"l2_prefetch": {"wo_bands": bad_band}}},
+                    spark.read_cluster("config/cluster.json", shape),
+                )
+                warnings = spark.qualified_recipe_problems(bad, self._nodes_for(bad), prod_lock)
+                self.assertTrue(
+                    any(f"l2_prefetch.wo_bands={bad_band!r}, expected qualified {expected_band!r}" in w for w in warnings),
+                    f"{shape}: expected WO band warning, got {warnings}",
+                )
+
+    def test_command_doctor_does_not_rewrite_canonical_to_leftover_switched_local_json(self) -> None:
+        import argparse
+        import tempfile
+
+        cluster = spark.read_cluster("config/cluster.json", "tp4-ring")
+        nodes = self._nodes_for(cluster)
+        upstreams = spark.read_json("upstreams.lock.json")
+        seen_canonical: list[str] = []
+
+        def fake_summarize(warnings, cluster_config):
+            seen_canonical.append(cluster_config)
+            return warnings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            (fake_root / "config").mkdir()
+            (fake_root / "config/switched.local.json").write_text("{}\n", encoding="utf-8")
+            args = argparse.Namespace(cluster_config=None, live=True, verbose=False, shape="tp4-ring")
+            with mock.patch.object(spark, "ROOT", fake_root), \
+                    mock.patch.object(spark, "cluster_config_path", return_value=(fake_root / "config/cluster.json", "config/cluster.json")), \
+                    mock.patch.object(spark, "configuration", return_value=(cluster, nodes, upstreams)), \
+                    mock.patch.object(spark, "local_doctor", return_value=[]), \
+                    mock.patch.object(spark, "live_doctor", return_value=[spark.Warn("sample warning")]), \
+                    mock.patch.object(spark, "weight_fragmentation_findings", return_value=[]), \
+                    mock.patch.object(spark, "summarize_live_warnings", side_effect=fake_summarize), \
+                    mock.patch.object(spark, "report_doctor", return_value=0):
+                spark.command_doctor(args)
+        self.assertEqual(seen_canonical, ["config/cluster.json"])
+
+
 if __name__ == "__main__":
     unittest.main()

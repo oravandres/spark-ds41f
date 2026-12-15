@@ -1215,6 +1215,45 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
         ):
             recipe.resolve(bad_recipe, "tp4-ring")
 
+    def test_shape_inheritance_cycle_raises_clear_system_exit(self) -> None:
+        base = json.loads((ROOT / "config/cluster.json").read_text(encoding="utf-8"))
+        base["shapes"]["cycle-a"] = {"extends": "cycle-b"}
+        base["shapes"]["cycle-b"] = {"extends": "cycle-a"}
+        with self.assertRaisesRegex(SystemExit, r"cycle.*cycle-a -> cycle-b -> cycle-a"):
+            recipe.shape_entry(base, "cycle-a")
+
+        base["shapes"]["self-loop"] = {"extends": "self-loop"}
+        with self.assertRaisesRegex(SystemExit, r"cycle.*self-loop -> self-loop"):
+            recipe.shape_entry(base, "self-loop")
+
+    def test_additional_config_preserves_unmanaged_keys_across_child_and_site_updates(self) -> None:
+        prod = json.loads((ROOT / "config/cluster.json").read_text(encoding="utf-8"))
+        tp4 = recipe.resolve(prod, "tp4-ring")
+        at = tp4["serve_args"].index("--additional-config") + 1
+        payload = json.loads(tp4["serve_args"][at])
+        payload["custom_unmanaged_flag"] = {"keep": True}
+        tp4["serve_args"][at] = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+
+        child = recipe.overlay(
+            {"extends": {}, "set": {"ced": {"replay_window": 256, "prefix_extend": True}}},
+            tp4,
+        )
+        self.assertEqual(self._additional(child)["custom_unmanaged_flag"], {"keep": True})
+        self.assertEqual(self._additional(child)["ced"]["replay_window"], 256)
+
+        sited = recipe.with_site_settings(tp4, {"ced": {"replay_window": 512}})
+        self.assertEqual(self._additional(sited)["custom_unmanaged_flag"], {"keep": True})
+        self.assertEqual(self._additional(sited)["ced"]["replay_window"], 512)
+
+        # Removing all managed keys still preserves unmanaged keys in --additional-config.
+        unsets = [k for k in ("ced", "scheduler", "l2_prefetch", "expert_offload", "pipeline_parallel", "sink") if k in tp4]
+        unsets += [f"host.{k}" for k in ("display_carveout_weights", "roce_aux_efficiency_cores") if k in tp4.get("host", {})]
+        stripped = recipe.overlay(
+            {"extends": {}, "set": {"speculative": {"dead_rows_tau": None}}, "unset": unsets},
+            tp4,
+        )
+        self.assertEqual(self._additional(stripped), {"custom_unmanaged_flag": {"keep": True}})
+
 
 if __name__ == "__main__":
     unittest.main()

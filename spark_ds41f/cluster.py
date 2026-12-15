@@ -1823,13 +1823,14 @@ def profile_caches(
             for part, read_only in entries:
                 if read_only and not include_read_only:
                     continue
-                if part in values:
-                    named, prev_ro = values[part]
+                normalized = str(PurePosixPath(part)) if ".." not in PurePosixPath(part).parts else part
+                if normalized in values:
+                    named, prev_ro = values[normalized]
                     if variable not in named:
                         named.append(variable)
-                    values[part] = (named, prev_ro and read_only)
+                    values[normalized] = (named, prev_ro and read_only)
                 else:
-                    values[part] = ([variable], read_only)
+                    values[normalized] = ([variable], read_only)
         if not any_set:
             unset.append(f"{name}: the profile sets no {' or '.join(variables)}; skipped")
         for value, (named, read_only) in values.items():

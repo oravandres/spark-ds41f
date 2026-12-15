@@ -88,9 +88,26 @@ def problems(cluster: dict) -> list[str]:
     if value is not None and value != selected:
         errors.append(f"kernel_backend {selected} requires {ENVIRONMENT}={selected}")
     if selected == "tilelang":
-        cache = PurePosixPath(str(env.get(CACHE_ENVIRONMENT, "")))
-        if not cache.is_absolute() or not cache.is_relative_to("/cache") or cache == PurePosixPath("/cache"):
-            errors.append(f"kernel_backend tilelang requires {CACHE_ENVIRONMENT} under /cache/")
+        raw_cache = str(env.get(CACHE_ENVIRONMENT, ""))
+        roots = raw_cache.split(":") if ":" in raw_cache else [raw_cache]
+        if any(not root for root in roots):
+            errors.append(
+                f"kernel_backend tilelang requires {CACHE_ENVIRONMENT} under /cache/ "
+                "(multi-root paths must not contain empty segments)"
+            )
+        else:
+            for root in roots:
+                cache = PurePosixPath(root)
+                if (
+                    not cache.is_absolute()
+                    or ".." in cache.parts
+                    or not cache.is_relative_to("/cache")
+                    or cache == PurePosixPath("/cache")
+                ):
+                    errors.append(
+                        f"kernel_backend tilelang requires {CACHE_ENVIRONMENT} under /cache/ (got {root!r})"
+                    )
+                    break
     return errors
 
 

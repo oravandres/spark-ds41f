@@ -198,9 +198,12 @@ def capture_problems(cluster: dict) -> tuple[list[str], list[str]]:
     return [], []
 
 
-def shape_entry(recipe: dict, name: str) -> dict:
+def shape_entry(recipe: dict, name: str, _seen: tuple[str, ...] = ()) -> dict:
     """The shape's own entry merged over the one it extends."""
     shapes = recipe["shapes"]
+    if name in _seen:
+        cycle = " -> ".join((*_seen, name))
+        raise SystemExit(f"shape inheritance cycle: {cycle}")
     if name not in shapes:
         raise SystemExit(f"unknown shape {name!r}; the recipe defines {', '.join(sorted(shapes))}")
     entry = shapes[name]
@@ -209,7 +212,7 @@ def shape_entry(recipe: dict, name: str) -> dict:
         raise SystemExit(f"shape {name}: {', '.join(sorted(unknown))} belong to every shape, not one")
     if "extends" not in entry:
         return copy.deepcopy(entry)
-    base = shape_entry(recipe, entry["extends"])
+    base = shape_entry(recipe, entry["extends"], (*_seen, name))
     merged = copy.deepcopy(base)
     for key, value in entry.items():
         if key == "extends":
@@ -648,6 +651,14 @@ def _validate_sink(sink_cfg: object) -> dict[str, object]:
     return out
 
 
+MANAGED_ADDITIONAL_KEYS = frozenset((
+    *TYPED_FEATURE_KEYS,
+    "display_carveout_weights",
+    "roce_aux_efficiency_cores",
+    "dead_rows_tau",
+))
+
+
 def _with_additional_config(
     cluster: dict,
     *,
@@ -655,7 +666,22 @@ def _with_additional_config(
     had_managed_additional: bool = False,
 ) -> None:
     """Validate typed cluster feature blocks and render ``--additional-config`` in ``serve_args``."""
-    additional: dict[str, object] = {}
+    args = list(cluster.get("serve_args", []))
+    preserved_unmanaged: dict[str, object] = {}
+    if "--additional-config" in args:
+        at = args.index("--additional-config")
+        if at + 1 >= len(args) or args[at + 1].startswith("--"):
+            raise SystemExit("--additional-config in serve_args lacks a JSON value")
+        try:
+            existing_payload = json.loads(args[at + 1])
+        except ValueError:
+            existing_payload = None
+        if isinstance(existing_payload, dict):
+            preserved_unmanaged = {
+                k: v for k, v in existing_payload.items() if k not in MANAGED_ADDITIONAL_KEYS
+            }
+
+    additional: dict[str, object] = dict(preserved_unmanaged)
     forbidden_env: set[str] = set()
     forbid_expert_prefix = False
 
@@ -723,7 +749,6 @@ def _with_additional_config(
             additional["roce_aux_efficiency_cores"] = val
             forbidden_env.add("VLLM_ROCE_AUX_EFFICIENCY_CORES")
 
-    args = list(cluster.get("serve_args", []))
     tau = _existing_dead_rows_tau(args) if dead_rows_tau is _KEEP_TAU else dead_rows_tau
     if "--speculative-config" not in args and dead_rows_tau is _KEEP_TAU:
         tau = None

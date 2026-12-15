@@ -417,16 +417,24 @@ BOOT_PROBE = (
 def jit_cache_dirs(cluster: dict) -> list[str]:
     """The host directories of the container's kernel caches: each cache variable's path in
     the container mapped back through the container's mounts to a node path."""
+    from pathlib import PurePosixPath
+
     environment, mounts, out = cluster.get("environment", {}), cluster.get("container", {}).get("mounts", []), []
     for key in JIT_CACHE_ENVIRONMENT:
-        inside = environment.get(key)
-        if not inside:
+        raw = environment.get(key)
+        if not raw:
             continue
-        for mount in mounts:
-            source, target = str(mount[0]), str(mount[1]).rstrip("/")
-            if inside == target or inside.startswith(target + "/"):
-                out.append(spark.host_path(cluster, source.rstrip("/") + inside[len(target):]))
-                break
+        raw_str = str(raw)
+        roots = raw_str.split(":") if key in spark.MULTI_ROOT_CACHE_VARIABLES and ":" in raw_str else [raw_str]
+        for inside in roots:
+            if not inside:
+                continue
+            normalized = str(PurePosixPath(inside)) if ".." not in PurePosixPath(inside).parts else inside
+            for mount in mounts:
+                source, target = str(mount[0]), str(mount[1]).rstrip("/")
+                if normalized == target or normalized.startswith(target + "/"):
+                    out.append(spark.host_path(cluster, source.rstrip("/") + normalized[len(target):]))
+                    break
     return list(dict.fromkeys(out))
 
 
