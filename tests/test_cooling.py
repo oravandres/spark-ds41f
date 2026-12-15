@@ -326,6 +326,25 @@ class CoolingTest(unittest.TestCase):
             with self.assertRaisesRegex(cand.Refused, "held by 'someone-else'"):
                 cand.command_reboot(parsed, ssh=object())
 
+    def test_cool_nodes_fails_immediately_when_temperature_reading_drops_mid_cooling(self):
+        # Even without fan control (passive mode), a missing reading on a rank during cooling
+        # must raise naming the affected node and restore fans instead of timing out with WARN.
+        seq = {"dgx1": iter([56.0, 52.0]), "dgx2": iter([55.0, None])}
+        with patch.object(spark, "hottest_zone_c", side_effect=lambda _n, node: next(seq[node["name"]])), \
+             patch.object(spark.time, "sleep"), \
+             patch.object(spark, "restore_fan_control", return_value=None) as restore, \
+             contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, r"cannot read the thermal zones of dgx2"):
+                spark.cool_nodes(
+                    {},
+                    [{"name": "dgx1"}, {"name": "dgx2"}],
+                    below_c=49.0,
+                    timeout_s=60.0,
+                    poll_s=1.0,
+                    fan_control=False,
+                )
+        self.assertEqual(restore.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

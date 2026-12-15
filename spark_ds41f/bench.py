@@ -316,6 +316,8 @@ REBOOT_THERMAL_FAN_QUERY = (
 
 def hottest_zone_c(nodes: dict, node: dict) -> float | None:
     result = run_ssh(nodes, node, "sh", "-c", HOTTEST_ZONE_QUERY)
+    if result.returncode != 0:
+        return None
     try:
         return int(result.stdout.strip()) / 1000
     except ValueError:
@@ -439,6 +441,9 @@ def cool_nodes(
                     break
                 time.sleep(poll_s)
                 temperatures = readings()
+                unreadable = [node["name"] for node, value in zip(targets, temperatures) if value is None]
+                if unreadable:
+                    raise RuntimeError(f"cannot read the thermal zones of {', '.join(unreadable)}")
         finally:
             restored = list(pool.map(
                 lambda pair: restore_fan_control(nodes, pair[0], pair[1]), zip(targets, controls)
@@ -1166,15 +1171,36 @@ def bench_suite(args: argparse.Namespace, cluster: dict, nodes: dict, config_nam
     output.mkdir(parents=True, exist_ok=True)
     conditions: dict = {"cooling": None, "fan_curve": []}
     halted: list[str] = []
+    halt_lock = threading.Lock()
     child: dict[str, subprocess.Popen] = {}
+    signaled = False
+
+    def _signal_child_locked() -> None:
+        nonlocal signaled
+        proc = child.get("process")
+        if proc is not None and not signaled and proc.poll() is None:
+            signaled = True
+            proc.send_signal(signal.SIGINT)
 
     def halt(reason: str) -> None:
-        if halted:
-            return
-        halted.append(reason)
-        print(f"HALT: {reason}", flush=True)
-        if "process" in child and child["process"].poll() is None:
-            child["process"].send_signal(signal.SIGINT)
+        with halt_lock:
+            if not halted:
+                halted.append(reason)
+                print(f"HALT: {reason}", flush=True)
+            _signal_child_locked()
+
+    def _wait_child(proc: subprocess.Popen) -> int:
+        while True:
+            try:
+                try:
+                    return proc.wait(timeout=1.0)
+                except TypeError:
+                    return proc.wait()
+            except subprocess.TimeoutExpired:
+                try:
+                    memory.check()
+                except BenchAbort as error:
+                    halt(str(error))
 
     memory = MemoryWatch(nodes, float(cluster["host"]["memguard_gib"]) + 1, halt)
     code = SUITE_REFUSED
@@ -1217,20 +1243,32 @@ def bench_suite(args: argparse.Namespace, cluster: dict, nodes: dict, config_nam
         else:
             suite_env.pop("SPARK_BENCH_COOL", None)
         try:
-            child["process"] = subprocess.Popen(argv, cwd=ROOT, env=suite_env)
-            try:
-                returncode = child["process"].wait()
-            except KeyboardInterrupt:
-                halt("interrupted")
-                returncode = child["process"].wait()
+            with halt_lock:
+                already_halted = bool(halted)
+            if already_halted:
+                returncode = SUITE_FAILED
+            else:
+                proc = subprocess.Popen(argv, cwd=ROOT, env=suite_env)
+                with halt_lock:
+                    child["process"] = proc
+                    if halted:
+                        _signal_child_locked()
+                try:
+                    returncode = _wait_child(proc)
+                except KeyboardInterrupt:
+                    halt("interrupted")
+                    returncode = proc.wait()
         finally:
             os.unlink(metadata)
-        code = SUITE_FAILED if returncode or halted else 0
+        with halt_lock:
+            was_halted = bool(halted)
+        code = SUITE_FAILED if returncode or was_halted else 0
     finally:
         conditions["fan_stop_failures"] = stop_fan_curve(nodes, nodes["nodes"], conditions["fan_curve"])
         conditions["thermal"] = memory.thermal_summary()
         conditions["memory"] = memory.close()
-        conditions["halted"] = halted[0] if halted else None
+        with halt_lock:
+            conditions["halted"] = halted[0] if halted else None
         if getattr(args, "cool_for_reboot", False):
             try:
                 conditions["reboot_cooling"] = cool_for_reboot(

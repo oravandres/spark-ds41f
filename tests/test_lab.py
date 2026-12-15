@@ -1998,6 +1998,207 @@ class WindowCloseConcurrencyTest(unittest.TestCase):
         self.assertTrue(observed.get("finished"))
         self.assertFalse(observed.get("alive"))
 
+    def test_delayed_window_open_does_not_overwrite_newer_hold(self) -> None:
+        # A second window opens while the first window_open is waiting in idle_for(30).
+        newer = lab.new_hold(0, "newer-owner", at=2_000_000.0)
+        newer["window"] = "dgx1-2000000"
+
+        def idle_with_concurrent_open(seconds: int = 30, interval: int = 5) -> bool:
+            lab.write_json_atomic(lab.HOLD, newer)
+            return True
+
+        with mock.patch.object(lab, "published_problems", return_value=[]), \
+                mock.patch.object(lab, "production_live", return_value=True), \
+                mock.patch.object(lab, "idle_for", side_effect=idle_with_concurrent_open), \
+                mock.patch.object(lab.subprocess, "Popen") as popen, \
+                mock.patch.object(lab, "log"):
+            lab.window_open(0, "delayed-writer")
+        self.assertEqual(lab.read_hold()["window"], "dgx1-2000000")
+        self.assertEqual(lab.read_hold()["holder"], newer["holder"])
+        popen.assert_not_called()
+
+    def test_delayed_window_open_refuses_foreign_hold_created_during_idle_wait(self) -> None:
+        foreign = {"holder": "other-agent", "since": "2026-12-15T00:00:00Z"}
+
+        def idle_with_foreign_hold(seconds: int = 30, interval: int = 5) -> bool:
+            lab.write_json_atomic(lab.HOLD, foreign)
+            return True
+
+        with mock.patch.object(lab, "published_problems", return_value=[]), \
+                mock.patch.object(lab, "production_live", return_value=True), \
+                mock.patch.object(lab, "idle_for", side_effect=idle_with_foreign_hold), \
+                mock.patch.object(lab.subprocess, "Popen") as popen, \
+                mock.patch.object(lab, "log"):
+            with self.assertRaisesRegex(SystemExit, "other-agent"):
+                lab.window_open(0, "delayed-writer")
+        self.assertEqual(lab.read_hold()["holder"], "other-agent")
+        popen.assert_not_called()
+
+    def test_execute_stops_and_joins_heartbeat_thread_on_keyboard_interrupt(self) -> None:
+        self._write_hold(window="dgx1-1000", heartbeat_at=1_000_000.0)
+        spawned: list[threading.Thread] = []
+        real_thread = threading.Thread
+
+        def capture_thread(*args, **kwargs):
+            t = real_thread(*args, **kwargs)
+            spawned.append(t)
+            return t
+
+        step = {"kind": "stop", "remove": False}
+        with mock.patch.object(lab, "plan", return_value=[step]), \
+                mock.patch.object(lab, "window_should_close", return_value=None), \
+                mock.patch.object(lab, "plan_problems", return_value=[]), \
+                mock.patch.object(lab, "container_running", side_effect=KeyboardInterrupt), \
+                mock.patch.object(lab, "beat"), \
+                mock.patch.object(lab, "log"), \
+                mock.patch.object(lab.threading, "Thread", side_effect=capture_thread):
+            with self.assertRaises(KeyboardInterrupt):
+                lab.execute({"run": "r", "jobs": []}, dry=False, keep_open=True)
+        self.assertEqual(len(spawned), 1)
+        self.assertFalse(spawned[0].is_alive())
+
+
+class TransferOverlayAndShapeChecksTest(unittest.TestCase):
+    def test_profile_workload_fails_with_rank_on_rsync_error(self) -> None:
+        step = {"config": "profile.json", "label": "cand", "workload": "decode",
+                "argv": ["profile.py"], "out": "trace"}
+        nodes = {"nodes": [{"name": "dgx1", "rank": 0, "head": True, "management_ip": "10.0.0.1"},
+                           {"name": "dgx2", "rank": 1, "head": False, "management_ip": "10.0.0.2"}]}
+        calls = {"n": 0}
+
+        def fake_run(cmd, **kw):
+            if cmd[0] == "rsync":
+                if "10.0.0.2" in " ".join(cmd) or "dgx2" in " ".join(cmd):
+                    return subprocess.CompletedProcess(cmd, 23, "", "rsync error: partial transfer")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def fake_ssh(_nodes, _node, *cmd):
+            calls["n"] += 1
+            return subprocess.CompletedProcess(cmd, 0, "128\n", "")
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(lab, "ROOT", Path(directory)), \
+                mock.patch.object(lab, "profiler_dir", return_value="/cache/profile"), \
+                mock.patch.object(lab, "container_name", return_value="spark-ds41f"), \
+                mock.patch.object(lab, "nodes_config", return_value=nodes), \
+                mock.patch.object(lab, "production_configuration", return_value=({}, nodes, {})), \
+                mock.patch.object(lab.spark, "repository_path", return_value="/repo"), \
+                mock.patch.object(lab.spark, "transfer_target", side_effect=lambda _n, node: node["management_ip"]), \
+                mock.patch.object(lab.spark, "ssh_options", return_value=[]), \
+                mock.patch.object(lab.spark, "run_ssh", side_effect=fake_ssh), \
+                mock.patch.object(lab.time, "sleep"), \
+                mock.patch.object(lab, "log"), \
+                mock.patch.object(lab.subprocess, "run", side_effect=fake_run):
+            with self.assertRaisesRegex(RuntimeError, r"dgx2.*rank 1.*23"):
+                lab.profile_workload(step)
+
+    def test_kernel_bundle_rsync_failure_names_affected_rank(self) -> None:
+        step = {"kind": "kernel", "out": "results/private/lab/r",
+                "bundles": [{"bundle": "bundles/mhc", "node": "dgx2"}]}
+        cluster = json.loads((ROOT / "config/cluster.json").read_text())
+        nodes = json.loads((ROOT / "config/nodes.example.json").read_text())
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(lab, "ROOT", Path(directory)), \
+                mock.patch.object(lab, "production_configuration", return_value=(cluster, nodes, None)), \
+                mock.patch.object(lab.spark, "cool_nodes", return_value=[]), \
+                mock.patch.object(lab.spark, "run_ssh", return_value=subprocess.CompletedProcess([], 0, "{}", "")), \
+                mock.patch.object(
+                    lab.subprocess, "run",
+                    return_value=subprocess.CompletedProcess(["rsync"], 12, "", "protocol stream error"),
+                ):
+            bundle = Path(directory) / "bundles" / "mhc"
+            bundle.mkdir(parents=True)
+            (bundle / "candidate.json").write_text(json.dumps({"sync": []}))
+            with self.assertRaisesRegex(RuntimeError, r"dgx2.*rank 1.*12"):
+                lab.run_kernel_bundles(step)
+
+    def test_overlay_manifest_hashes_spark_ds41_site_packages_and_rejects_missing_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pkg_file = Path(directory) / "engram.py"
+            pkg_file.write_text("x = 42\n")
+            mounts = [[
+                "{home}/engram.py",
+                "/usr/local/lib/python3.12/dist-packages/spark_ds41/model/engram.py",
+                "ro",
+            ]]
+            lines = lab.overlay_manifest({"container": {"mounts": mounts}, "host": {"home": directory}})
+            digest = hashlib.sha256(b"x = 42\n").hexdigest()
+            self.assertEqual(
+                lines,
+                [f"{digest}  {pkg_file} -> /usr/local/lib/python3.12/dist-packages/spark_ds41/model/engram.py"],
+            )
+            missing_mounts = [[
+                "{home}/missing.py",
+                "/usr/local/lib/python3.12/dist-packages/spark_ds41/model/missing.py",
+                "ro",
+            ]]
+            with self.assertRaises(FileNotFoundError):
+                lab.overlay_manifest({"container": {"mounts": missing_mounts}, "host": {"home": directory}})
+
+    def test_bundle_command_rejects_unmapped_spark_ds41_or_unknown_overlay_package(self) -> None:
+        base_candidate = {
+            "image": "img:tag",
+            "argv": ["/r/test.py"],
+            "source_root": "/opt/spark-ds41f/candidate",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory)
+            f = bundle / "overlay" / "spark_ds41" / "model" / "engram.py"
+            f.parent.mkdir(parents=True)
+            f.write_text("x = 1\n")
+            with self.assertRaisesRegex(ValueError, "spark_ds41"):
+                lab.bundle_command(bundle, base_candidate, bundle / "out")
+            mapped = lab.bundle_command(
+                bundle,
+                {**base_candidate, "spark_ds41_root": "/usr/local/lib/python3.12/dist-packages/spark_ds41"},
+                bundle / "out",
+            )
+            self.assertIn(
+                f"{f}:/usr/local/lib/python3.12/dist-packages/spark_ds41/model/engram.py:ro",
+                mapped,
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory)
+            bad = bundle / "overlay" / "vllmm" / "foo.py"
+            bad.parent.mkdir(parents=True)
+            bad.write_text("x = 1\n")
+            with self.assertRaisesRegex(ValueError, "vllmm"):
+                lab.bundle_command(bundle, base_candidate, bundle / "out")
+
+    def test_plan_problems_flags_measure_concurrency_exceeding_arm_shape(self) -> None:
+        # release profile asks for 1,2,4,8,16,32 streams, which exceeds tp3-triangle's max-num-seqs 16.
+        spec = {
+            "experiment": "experiments/x",
+            "run": "bad-shape",
+            "jobs": [{
+                "kind": "measure",
+                "profile": "release",
+                "arms": [{"config": "config/cluster.json", "label": "a"}],
+            }],
+        }
+        steps = lab.plan(spec)
+        with mock.patch.object(lab, "arm_problems", return_value=[]):
+            problems = lab.plan_problems(steps)
+        self.assertTrue(
+            any("concurrency 32" in p and "max-num-seqs 16" in p for p in problems),
+            f"expected concurrency/shape mismatch in {problems}",
+        )
+        ok_spec = {
+            "experiment": "experiments/x",
+            "run": "ok-shape",
+            "jobs": [{
+                "kind": "measure",
+                "profile": "release-tp3",
+                "arms": [{"config": "config/cluster.json", "label": "a"}],
+            }],
+        }
+        ok_steps = lab.plan(ok_spec)
+        with mock.patch.object(lab, "arm_problems", return_value=[]):
+            ok_problems = lab.plan_problems(ok_steps)
+        self.assertFalse(any("bench concurrency" in p for p in ok_problems), ok_problems)
+
 
 if __name__ == "__main__":
     unittest.main()

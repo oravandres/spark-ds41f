@@ -1024,8 +1024,17 @@ def window_open(minutes: int, note: str, dry: bool = False) -> None:
                          + "".join(f"\n  {line}" for line in live_problems))
     if not idle_for(30):
         raise SystemExit("not opening: the cluster is serving requests")
-    hold = new_hold(minutes, note)
-    write_json_atomic(HOLD, hold)
+    with hold_lock():
+        existing = read_hold()
+        if existing and not hold_is_ours(existing):
+            raise SystemExit(
+                f"cluster held by {existing.get('holder')!r} since {existing.get('since')}; not opening"
+            )
+        if hold_is_ours(existing):
+            log(f"window {existing['window']} already open")
+            return
+        hold = new_hold(minutes, note)
+        write_json_atomic(HOLD, hold)
     log(f"window {hold['window']} open until {hold['expected_end'] or 'released'}; "
         f"restores {PRODUCTION_CONFIG}")
     watchdog_log = ROOT / "results" / "private" / "lab" / f"watchdog-{hold['window']}.log"
@@ -1159,12 +1168,26 @@ def watchdog(max_age: int, once: bool) -> None:
 
 # ---------------------------------------------------------------- overlays
 
+_SPARK_DS41_OVERLAY_RE = re.compile(r"/(?:site|dist)-packages/spark_ds41(?:/|$)")
+
+
+def _is_overlay_destination(destination: str) -> bool:
+    return (
+        any(destination.startswith(f"{root}/") for root in SOURCE_ROOTS)
+        or bool(_SPARK_DS41_OVERLAY_RE.search(destination))
+    )
+
+
 def overlay_manifest(config: dict) -> list[str]:
-    """The SHA-256 of every file the arm mounts over the image's source trees."""
+    """The SHA-256 of every file the arm mounts over the image's source or spark_ds41 trees."""
     lines = []
     for source, destination, _mode in config["container"]["mounts"]:
+        if not _is_overlay_destination(destination):
+            continue
         path = Path(spark.host_path(config, source))
-        if any(destination.startswith(f"{root}/") for root in SOURCE_ROOTS) and path.is_file():
+        if not path.exists():
+            raise FileNotFoundError(f"overlay source {path} for {destination} does not exist")
+        if path.is_file():
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             lines.append(f"{digest}  {path} -> {destination}")
     return lines
@@ -1639,6 +1662,8 @@ def plan_problems(steps: list[dict]) -> list[str]:
                 problems.extend(f"{step['config']}: {problem}" for problem in arm_problems(step["config"]))
         if step["kind"] == "cli" and step.get("suite"):
             problems.extend(suite_problems(step))
+        if step["kind"] == "cli" and not step.get("suite"):
+            problems.extend(bench_shape_problems(step))
         if step["kind"] == "table" and "reference" in step:
             problems.extend(reference_problems(step))
         if step["kind"] == "agentx_prepare":
@@ -1678,6 +1703,40 @@ def arm_problems(config: str) -> list[str]:
     the window stops serving."""
     cluster, nodes, upstreams = spark.configuration(argparse.Namespace(cluster_config=config))
     return spark.local_doctor(cluster, nodes, upstreams)
+
+
+def bench_shape_problems(step: dict) -> list[str]:
+    """Verify a bench CLI step's requested concurrency fits the arm's resolved --max-num-seqs."""
+    argv = step.get("argv", [])
+    if "--cluster-config" not in argv or "--concurrency" not in argv:
+        return []
+    config = argv[argv.index("--cluster-config") + 1]
+    if not (ROOT / config).is_file():
+        return []
+    raw_conc = argv[argv.index("--concurrency") + 1]
+    try:
+        requested = [int(part) for part in raw_conc.split(",") if part.strip()]
+    except ValueError:
+        return [f"{config}: invalid --concurrency {raw_conc!r}"]
+    if not requested:
+        return []
+    try:
+        cluster = spark.read_cluster(config)
+    except (OSError, ValueError, SystemExit):
+        return []
+    max_seqs_raw = spark.serve_arg(cluster, "--max-num-seqs")
+    if max_seqs_raw is None:
+        return []
+    try:
+        max_seqs = int(max_seqs_raw)
+    except ValueError:
+        return []
+    if max(requested) > max_seqs:
+        shape = cluster.get("shape") or config
+        return [
+            f"{config} ({shape}): bench concurrency {max(requested)} exceeds arm --max-num-seqs {max_seqs}"
+        ]
+    return []
 
 
 def suite_problems(step: dict) -> list[str]:
@@ -1887,9 +1946,18 @@ def profile_workload(step: dict) -> None:
     def fetch(node: dict) -> None:
         target = out / f"{workload}-trace" / node["name"]
         target.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["rsync", "-a", "-e", "ssh " + " ".join(spark.ssh_options()),
-                        f"{spark.transfer_target(nodes, node)}:{repo}/{host_relative}/{workload}/", f"{target}/"],
-                       check=False)
+        result = subprocess.run(
+            ["rsync", "-a", "-e", "ssh " + " ".join(spark.ssh_options()),
+             f"{spark.transfer_target(nodes, node)}:{repo}/{host_relative}/{workload}/", f"{target}/"],
+            capture_output=True, text=True, check=False,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()[-300:]
+            rank = node.get("rank", "?")
+            raise RuntimeError(
+                f"rsync trace fetch from {node['name']} (rank {rank}) failed with exit {result.returncode}"
+                + (f": {detail}" if detail else "")
+            )
 
     each(fetch)
 
@@ -2173,12 +2241,28 @@ def run_kernel_bundles(step: dict) -> list[dict]:
     home = spark.host_home(cluster)
 
     def rsync(node: dict, source: Path, destination: str) -> None:
-        spark.run_ssh(nodes, node, "mkdir", "-p", str(Path(destination).parent))
-        subprocess.run(["rsync", "-a", "--delete" if source.is_dir() else "--checksum",
-                        "-e", "ssh " + " ".join(spark.ssh_options()),
-                        f"{source}/" if source.is_dir() else str(source),
-                        f"{spark.transfer_target(nodes, node)}:{destination}{'/' if source.is_dir() else ''}"],
-                       check=False)
+        rank = node.get("rank", "?")
+        mk = spark.run_ssh(nodes, node, "mkdir", "-p", str(Path(destination).parent))
+        if mk.returncode != 0:
+            detail = (mk.stderr or mk.stdout or "").strip()[-300:]
+            raise RuntimeError(
+                f"mkdir for transfer to {node['name']} (rank {rank}) failed with exit {mk.returncode}"
+                + (f": {detail}" if detail else "")
+            )
+        result = subprocess.run(
+            ["rsync", "-a", "--delete" if source.is_dir() else "--checksum",
+             "-e", "ssh " + " ".join(spark.ssh_options()),
+             f"{source}/" if source.is_dir() else str(source),
+             f"{spark.transfer_target(nodes, node)}:{destination}{'/' if source.is_dir() else ''}"],
+            capture_output=True, text=True, check=False,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()[-300:]
+            raise RuntimeError(
+                f"rsync transfer to {node['name']} (rank {rank}) failed with exit {result.returncode} "
+                f"({source} -> {destination})"
+                + (f": {detail}" if detail else "")
+            )
 
     def one(entry: dict) -> dict:
         node = spark.node_by_name(nodes, entry["node"])
@@ -2283,183 +2367,189 @@ def execute(spec: dict, dry: bool, keep_open: bool, close_on_failure: bool = Tru
     restart = False
     booted = None  # the arm serving now: its container is the one sampled and whose logs are kept
     failed_points = []  # agentx points that failed; the job goes on to the next point's boot
-    for step in steps:
-        hold = read_hold()
-        if not hold_is_ours(hold):
-            failed = window_ending = "hold file lost"
-            break
-        reason = window_should_close(hold)
-        if reason:
-            failed = window_ending = reason
-            break
-        current["note"] = describe_step(step)
-        if window_id is None:
-            beat(current["note"])
-        else:
-            beat(current["note"], expected_window=window_id)
-        if step["kind"] != "sync" and not validated:
-            # After any sync, before the first boot: every file and Sonar argument
-            # the run needs, so a mistake costs seconds rather than a boot.
-            validated = True
-            problems = plan_problems(steps)
-            if problems:
-                failed = "invalid spec: " + "; ".join(problems)
+    try:
+        for step in steps:
+            hold = read_hold()
+            if not hold_is_ours(hold):
+                failed = window_ending = "hold file lost"
                 break
-        try:
-            if step["kind"] == "boot":
-                if step["config"] not in checked:
-                    config = spark.read_cluster(step["config"])
-                    manifest = ROOT / "results" / "private" / "lab" / f"overlays-{spec['run']}.txt"
-                    manifest.parent.mkdir(parents=True, exist_ok=True)
-                    with manifest.open("a") as handle:
-                        handle.write(f"# {step['config']}\n" + "".join(l + "\n" for l in overlay_manifest(config)))
-                    checked.add(step["config"])
-                if step.get("memory_out"):
-                    if not stop_cluster():
-                        failed = "stop before the memory snapshot failed"
-                        break
-                    snapshot = memory_before_boot(step.get("compact", False))
-                    (ROOT / step["memory_out"]).parent.mkdir(parents=True, exist_ok=True)
-                    write_json_atomic(ROOT / step["memory_out"], snapshot)
-                booted = step["config"]
-                samplers = (start_memory_samplers(ROOT / step["startup_memory_out"].removesuffix(".json"))
-                            if step.get("startup_memory_out") else None)
-                try:
-                    started = boot(step["config"])
-                finally:
-                    if samplers is not None:
-                        startup = stop_memory_samplers(samplers)
-                        (ROOT / step["startup_memory_out"]).parent.mkdir(parents=True, exist_ok=True)
-                        write_json_atomic(ROOT / step["startup_memory_out"], startup)
-                        for name, summary in startup.items():
-                            log(f"{name}: lowest MemAvailable {summary.get('min_available_gib')} GiB during the boot, "
-                                f"page cache up to {summary.get('max_cached_gib')} GiB"
-                                + (f" (from the old engine's stop at +{summary['old_engine_stopped_at_seconds']} s)"
-                                   if summary.get("before_old_engine_stopped") else ""))
-                if not started:
-                    failed = f"boot of {step['config']} failed"
-                    # A boot that dies keeps its evidence: the next boot replaces the containers.
-                    save_engine_logs(f"results/private/lab/{spec['run']}/boot-{step['label']}", config=booted)
-                    break
-            elif step["kind"] == "cli":
-                # A bench refuses a cluster that differs from its arm; that ends the job.
-                with Telemetry(step.get("telemetry_out")
-                               or (step["argv"][step["argv"].index("--output") + 1] if "--output" in step["argv"]
-                                   else f"results/private/lab/{spec['run']}-{step['label']}-bench"), booted):
-                    code = spark_cli(*step["argv"])
-                log(f"bench {step['label']} exit {code}")
-                if code == 1 and step.get("suite"):
-                    # A suite step failed or the run was halted: keep its other results and
-                    # measure the remaining arms.
-                    save_engine_logs(f"results/private/suites/{spec['run']}/{step['label']}", config=booted)
-                    if step.get("fail_on_suite_error"):
-                        failed = f"required suite {step['suite']} for {step['label']} exited {code}"
-                        break
-                elif code:
-                    failed = f"bench {step['label']} exited {code}"
-                    break
-            elif step["kind"] == "script":
-                with Telemetry(step["out"], booted) if step.get("telemetry", True) else contextlib.nullcontext():
-                    code = run_script(step)
-                log(f"{Path(step['argv'][0]).name} {step.get('label', '')} exit {code}")
-                if code:
-                    save_engine_logs(step["out"], config=booted)
-                    if "evidence" in step:
-                        failed = f"required evidence failed for {step['out']} (exit {code})"
-                        break
-            elif step["kind"] == "agentx_prepare":
-                if agentx_prepared(step):
-                    log(f"{step['dataset']} seed {step['seed']} already rebuilt on this host")
-                else:
-                    if container_running() and not stop_cluster():
-                        failed = "stop before the AgentX rebuild failed"
-                        break
-                    code = run_logged(agentx_prepare_command(step), step["out"])
-                    log(f"agentx prepare exit {code}")
-                    if code or not agentx_prepared(step):
-                        failed = f"the AgentX rebuild failed (exit {code}); see {step['out']}"
-                        break
-            elif step["kind"] == "clean":
-                code = run_logged(clean_command(step), f"{step['out']}.log")
-                summary = json.loads((ROOT / step["out"]).read_text()) if (ROOT / step["out"]).exists() else {}
-                problems = clean_problems(summary) if code == 0 and summary else [f"workload exited {code}"]
+            reason = window_should_close(hold)
+            if reason:
+                failed = window_ending = reason
+                break
+            current["note"] = describe_step(step)
+            if window_id is None:
+                beat(current["note"])
+            else:
+                beat(current["note"], expected_window=window_id)
+            if step["kind"] != "sync" and not validated:
+                # After any sync, before the first boot: every file and Sonar argument
+                # the run needs, so a mistake costs seconds rather than a boot.
+                validated = True
+                problems = plan_problems(steps)
                 if problems:
-                    failed = f"{step['label']}: the server was not idle before the point ({'; '.join(problems)})"
+                    failed = "invalid spec: " + "; ".join(problems)
                     break
-                log(f"{step['label']}: no request in {step['seconds']} s before the point")
-            elif step["kind"] == "agentx":
-                with Telemetry(f"{step['out']}/point", booted):
-                    code = run_logged(agentx_command(step), f"{step['out']}/lab.log")
-                log(f"agentx {step['label']} exit {code}")
-                if code:
-                    failed_points.append(step["label"])
-                    save_engine_logs(f"{step['out']}/point", config=booted)
-            elif step["kind"] == "sync":
-                if not sync_checkouts():
-                    failed = "sync failed"
-                    break
-                if keep_open and checkout_commit() != COMMIT_AT_START:
-                    # The rest of the job must not run on the code this process loaded.
-                    restart = True
-                    break
-            elif step["kind"] == "gpu_clocks":
-                if not set_gpu_clocks(step["lock"]):
-                    failed = "GPU clock change failed"
-                    break
-            elif step["kind"] == "profile":
-                # The threads' cores and L3 clusters beside the kernel traces.
-                with Telemetry(f"{step['out']}/{step['workload']}", step["config"]):
-                    profile_workload(step)
-            elif step["kind"] == "costs":
-                profile_costs(step)
-            elif step["kind"] == "curves":
-                save_curves(step)
-            elif step["kind"] == "table":
-                if (ROOT / step["argv"][0]).exists():
-                    run_script(step)
-                    table = (ROOT / step["out"]).read_text()
-                else:  # an experiment without tables_arms.py: each workload's summary line per arm
-                    table = summary_lines(step.get("summaries", []))
-                    (ROOT / step["out"]).parent.mkdir(parents=True, exist_ok=True)
-                    (ROOT / step["out"]).write_text(table)
-                curves = curves_table(step.get("curves", []))
-                if curves:
-                    table += "\n" + curves + "\n"
-                    (ROOT / step["out"]).write_text(table)
-                print(table, flush=True)
-            elif step["kind"] == "fresh_inventory":
-                fresh_inventory(step.get("config"))
-            elif step["kind"] == "stop":
-                if (step.get("remove") or container_running()) and not stop_cluster(remove=step.get("remove", False)):
-                    failed = "stop failed"
-                    break
-            elif step["kind"] == "analyze":
-                summary = analyze(step)
-                passed = summary["passed"]
-                log(f"analysed {step['out']}: {'PASSED' if passed else 'DIFFERENCES'}")
-                if not passed:
-                    failed = f"analysis of {step['out']} found differences"
-                    break
-            elif step["kind"] == "image":
-                problem = run_image(step)
-                if problem:
-                    failed = problem
-                    break
-            elif step["kind"] == "fabric":
-                for verdict in run_fabric(step):
-                    log(f"fabric {step['label']}@{verdict['node']}: exit {verdict['exit']}")
-            elif step["kind"] == "kernel":
-                verdicts = run_kernel_bundles(step)
-                for verdict in verdicts:
-                    log(f"kernel {verdict['bundle']}@{verdict['node']}: "
-                        f"{'pass' if verdict.get('passed') else 'FAIL'} ({verdict.get('seconds', '?')} s)")
-                log(f"kernel verdicts {'agree' if verdicts_agree(verdicts) else 'DISAGREE'} across nodes")
-        except Exception as error:  # a step that raises fails the run; the window still closes
-            log("".join(traceback.format_exception(error)).rstrip())
-            failed = f"{describe_step(step)} raised {type(error).__name__}: {error}"
-            break
-    stop_beating.set()
-    beater.join()
+            try:
+                if step["kind"] == "boot":
+                    if step["config"] not in checked:
+                        config = spark.read_cluster(step["config"])
+                        manifest = ROOT / "results" / "private" / "lab" / f"overlays-{spec['run']}.txt"
+                        manifest.parent.mkdir(parents=True, exist_ok=True)
+                        shape_note = f" (shape={config['shape']})" if config.get("shape") else ""
+                        with manifest.open("a") as handle:
+                            handle.write(
+                                f"# {step['config']}{shape_note}\n"
+                                + "".join(l + "\n" for l in overlay_manifest(config))
+                            )
+                        checked.add(step["config"])
+                    if step.get("memory_out"):
+                        if not stop_cluster():
+                            failed = "stop before the memory snapshot failed"
+                            break
+                        snapshot = memory_before_boot(step.get("compact", False))
+                        (ROOT / step["memory_out"]).parent.mkdir(parents=True, exist_ok=True)
+                        write_json_atomic(ROOT / step["memory_out"], snapshot)
+                    booted = step["config"]
+                    samplers = (start_memory_samplers(ROOT / step["startup_memory_out"].removesuffix(".json"))
+                                if step.get("startup_memory_out") else None)
+                    try:
+                        started = boot(step["config"])
+                    finally:
+                        if samplers is not None:
+                            startup = stop_memory_samplers(samplers)
+                            (ROOT / step["startup_memory_out"]).parent.mkdir(parents=True, exist_ok=True)
+                            write_json_atomic(ROOT / step["startup_memory_out"], startup)
+                            for name, summary in startup.items():
+                                log(f"{name}: lowest MemAvailable {summary.get('min_available_gib')} GiB during the boot, "
+                                    f"page cache up to {summary.get('max_cached_gib')} GiB"
+                                    + (f" (from the old engine's stop at +{summary['old_engine_stopped_at_seconds']} s)"
+                                       if summary.get("before_old_engine_stopped") else ""))
+                    if not started:
+                        failed = f"boot of {step['config']} failed"
+                        # A boot that dies keeps its evidence: the next boot replaces the containers.
+                        save_engine_logs(f"results/private/lab/{spec['run']}/boot-{step['label']}", config=booted)
+                        break
+                elif step["kind"] == "cli":
+                    # A bench refuses a cluster that differs from its arm; that ends the job.
+                    with Telemetry(step.get("telemetry_out")
+                                   or (step["argv"][step["argv"].index("--output") + 1] if "--output" in step["argv"]
+                                       else f"results/private/lab/{spec['run']}-{step['label']}-bench"), booted):
+                        code = spark_cli(*step["argv"])
+                    log(f"bench {step['label']} exit {code}")
+                    if code == 1 and step.get("suite"):
+                        # A suite step failed or the run was halted: keep its other results and
+                        # measure the remaining arms.
+                        save_engine_logs(f"results/private/suites/{spec['run']}/{step['label']}", config=booted)
+                        if step.get("fail_on_suite_error"):
+                            failed = f"required suite {step['suite']} for {step['label']} exited {code}"
+                            break
+                    elif code:
+                        failed = f"bench {step['label']} exited {code}"
+                        break
+                elif step["kind"] == "script":
+                    with Telemetry(step["out"], booted) if step.get("telemetry", True) else contextlib.nullcontext():
+                        code = run_script(step)
+                    log(f"{Path(step['argv'][0]).name} {step.get('label', '')} exit {code}")
+                    if code:
+                        save_engine_logs(step["out"], config=booted)
+                        if "evidence" in step:
+                            failed = f"required evidence failed for {step['out']} (exit {code})"
+                            break
+                elif step["kind"] == "agentx_prepare":
+                    if agentx_prepared(step):
+                        log(f"{step['dataset']} seed {step['seed']} already rebuilt on this host")
+                    else:
+                        if container_running() and not stop_cluster():
+                            failed = "stop before the AgentX rebuild failed"
+                            break
+                        code = run_logged(agentx_prepare_command(step), step["out"])
+                        log(f"agentx prepare exit {code}")
+                        if code or not agentx_prepared(step):
+                            failed = f"the AgentX rebuild failed (exit {code}); see {step['out']}"
+                            break
+                elif step["kind"] == "clean":
+                    code = run_logged(clean_command(step), f"{step['out']}.log")
+                    summary = json.loads((ROOT / step["out"]).read_text()) if (ROOT / step["out"]).exists() else {}
+                    problems = clean_problems(summary) if code == 0 and summary else [f"workload exited {code}"]
+                    if problems:
+                        failed = f"{step['label']}: the server was not idle before the point ({'; '.join(problems)})"
+                        break
+                    log(f"{step['label']}: no request in {step['seconds']} s before the point")
+                elif step["kind"] == "agentx":
+                    with Telemetry(f"{step['out']}/point", booted):
+                        code = run_logged(agentx_command(step), f"{step['out']}/lab.log")
+                    log(f"agentx {step['label']} exit {code}")
+                    if code:
+                        failed_points.append(step["label"])
+                        save_engine_logs(f"{step['out']}/point", config=booted)
+                elif step["kind"] == "sync":
+                    if not sync_checkouts():
+                        failed = "sync failed"
+                        break
+                    if keep_open and checkout_commit() != COMMIT_AT_START:
+                        # The rest of the job must not run on the code this process loaded.
+                        restart = True
+                        break
+                elif step["kind"] == "gpu_clocks":
+                    if not set_gpu_clocks(step["lock"]):
+                        failed = "GPU clock change failed"
+                        break
+                elif step["kind"] == "profile":
+                    # The threads' cores and L3 clusters beside the kernel traces.
+                    with Telemetry(f"{step['out']}/{step['workload']}", step["config"]):
+                        profile_workload(step)
+                elif step["kind"] == "costs":
+                    profile_costs(step)
+                elif step["kind"] == "curves":
+                    save_curves(step)
+                elif step["kind"] == "table":
+                    if (ROOT / step["argv"][0]).exists():
+                        run_script(step)
+                        table = (ROOT / step["out"]).read_text()
+                    else:  # an experiment without tables_arms.py: each workload's summary line per arm
+                        table = summary_lines(step.get("summaries", []))
+                        (ROOT / step["out"]).parent.mkdir(parents=True, exist_ok=True)
+                        (ROOT / step["out"]).write_text(table)
+                    curves = curves_table(step.get("curves", []))
+                    if curves:
+                        table += "\n" + curves + "\n"
+                        (ROOT / step["out"]).write_text(table)
+                    print(table, flush=True)
+                elif step["kind"] == "fresh_inventory":
+                    fresh_inventory(step.get("config"))
+                elif step["kind"] == "stop":
+                    if (step.get("remove") or container_running()) and not stop_cluster(remove=step.get("remove", False)):
+                        failed = "stop failed"
+                        break
+                elif step["kind"] == "analyze":
+                    summary = analyze(step)
+                    passed = summary["passed"]
+                    log(f"analysed {step['out']}: {'PASSED' if passed else 'DIFFERENCES'}")
+                    if not passed:
+                        failed = f"analysis of {step['out']} found differences"
+                        break
+                elif step["kind"] == "image":
+                    problem = run_image(step)
+                    if problem:
+                        failed = problem
+                        break
+                elif step["kind"] == "fabric":
+                    for verdict in run_fabric(step):
+                        log(f"fabric {step['label']}@{verdict['node']}: exit {verdict['exit']}")
+                elif step["kind"] == "kernel":
+                    verdicts = run_kernel_bundles(step)
+                    for verdict in verdicts:
+                        log(f"kernel {verdict['bundle']}@{verdict['node']}: "
+                            f"{'pass' if verdict.get('passed') else 'FAIL'} ({verdict.get('seconds', '?')} s)")
+                    log(f"kernel verdicts {'agree' if verdicts_agree(verdicts) else 'DISAGREE'} across nodes")
+            except Exception as error:  # a step that raises fails the run; the window still closes
+                log("".join(traceback.format_exception(error)).rstrip())
+                failed = f"{describe_step(step)} raised {type(error).__name__}: {error}"
+                break
+    finally:
+        stop_beating.set()
+        beater.join()
     if failed_points and not failed:
         failed = f"agentx points failed: {', '.join(failed_points)}"
     if restart:
@@ -2630,9 +2720,20 @@ def bundle_command(bundle: Path, candidate: dict, out: Path) -> list[str]:
         for path in sorted(p for p in overlay.rglob("*") if p.is_file()):
             relative = path.relative_to(overlay)
             package = relative.parts[0]
-            if package != "vllm":
-                continue
-            command += ["-v", f"{path}:{root}/{package}/{package}/{Path(*relative.parts[1:])}:ro"]
+            if package == "vllm":
+                command += ["-v", f"{path}:{root}/{package}/{package}/{Path(*relative.parts[1:])}:ro"]
+            elif package == "spark_ds41":
+                spark_root = candidate.get("spark_ds41_root")
+                if not spark_root:
+                    raise ValueError(
+                        f"bundle overlay/{relative.as_posix()} targets spark_ds41 without spark_ds41_root; "
+                        "set spark_ds41_root or mount the file explicitly"
+                    )
+                command += ["-v", f"{path}:{str(spark_root).rstrip('/')}/{Path(*relative.parts[1:])}:ro"]
+            else:
+                raise ValueError(
+                    f"unsupported overlay package {package!r} in overlay/{relative.as_posix()}"
+                )
     for source, destination in bundle_mounts(bundle, candidate):
         command += ["-v", f"{source}:{destination}:ro"]
     command += ["-v", f"{compile_cache(candidate)}:/c"]

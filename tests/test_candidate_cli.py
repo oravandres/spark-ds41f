@@ -855,6 +855,37 @@ class StatusTest(unittest.TestCase):
                                         "--to", "tp4-switched", "tp3-switched"])
         self.assertFalse(args.apply)
 
+    def test_heartbeat_age_parses_utc_across_timezones_and_dst(self):
+        import calendar
+        import os
+        import time as time_mod
+
+        cases = (
+            ("2026-07-15T12:00:00Z", 90),   # July (DST active in Europe/Tallinn)
+            ("2026-12-15T12:00:00Z", 90),   # December (standard time)
+        )
+        old_tz = os.environ.get("TZ")
+        try:
+            for tz_name in ("UTC", "Europe/Tallinn"):
+                os.environ["TZ"] = tz_name
+                if hasattr(time_mod, "tzset"):
+                    time_mod.tzset()
+                for stamp, expected_age in cases:
+                    epoch = calendar.timegm(time_mod.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
+                    with self.subTest(tz=tz_name, stamp=stamp), \
+                            unittest.mock.patch.object(candidate.time, "time", return_value=epoch + expected_age):
+                        self.assertEqual(candidate.heartbeat_age({"heartbeat": stamp}), f"{expected_age} s ago")
+            self.assertEqual(candidate.heartbeat_age({}), "unknown")
+            self.assertEqual(candidate.heartbeat_age({"heartbeat": "not-a-time"}), "unknown")
+            self.assertEqual(candidate.heartbeat_age({"heartbeat": None}), "unknown")
+        finally:
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            if hasattr(time_mod, "tzset"):
+                time_mod.tzset()
+
 
 if __name__ == "__main__":
     unittest.main()

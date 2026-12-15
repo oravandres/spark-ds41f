@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime as dt
 import fcntl
 import fnmatch
 import json
@@ -540,10 +541,14 @@ def read_state(ssh: Ssh, testbed: Testbed) -> QueueState:
     return parse_state(testbed, result.stdout)
 
 
-def heartbeat_age(hold: dict) -> str:
+def heartbeat_age(hold: dict, at: float | None = None) -> str:
     try:
-        stamp = time.mktime(time.strptime(hold["heartbeat"], "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
-        return f"{time.time() - stamp:.0f} s ago"
+        raw = hold["heartbeat"]
+        if not isinstance(raw, str):
+            return "unknown"
+        stamp = dt.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
+        now_s = time.time() if at is None else at
+        return f"{now_s - stamp:.0f} s ago"
     except (KeyError, ValueError, TypeError):
         return "unknown"
 

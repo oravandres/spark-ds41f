@@ -729,5 +729,122 @@ class BetweenBenchCoolingTest(unittest.TestCase):
         self.assertAlmostEqual(sp_floor["range_pct"], 0.4, delta=0.05)
 
 
+class BenchSuiteHaltRaceTest(unittest.TestCase):
+    def _run_suite_case(self, watch_cls, child_cls):
+        cluster = spark.read_cluster("config/cluster.json", "tp4-ring")
+        cluster["environment"]["VLLM_SERVER_DEV_MODE"] = "1"
+        nodes = spark.read_json("config/examples/nodes-ring4.json")
+        spark.sonar.checkout()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "run"
+            options = spark.parser().parse_args([
+                "--cluster-config", "config/cluster.json",
+                "bench", "--suite", "release", "--compare", "none", "--output", str(out),
+            ])
+            with mock.patch.object(spark, "configuration", return_value=(cluster, nodes, {})), \
+                    mock.patch.object(spark, "bench_identity", return_value={
+                        "transport": "oneshot-ring4", "live_problems": [], "live_warnings": [],
+                    }), \
+                    mock.patch.object(spark, "cool_nodes", return_value=[]), \
+                    mock.patch.object(spark, "start_fan_curve", return_value=[]), \
+                    mock.patch.object(spark, "stop_fan_curve", return_value=[]), \
+                    mock.patch.object(spark, "MemoryWatch", watch_cls), \
+                    mock.patch.object(spark.subprocess, "Popen", child_cls), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code = options.func(options)
+            conditions = json.loads((out / "conditions.json").read_text())
+            return code, conditions
+
+    def test_pre_spawn_memory_halt_skips_spawning_child_and_records_outcome(self) -> None:
+        spawned: list = []
+
+        class PreHaltWatch:
+            def __init__(self, _nodes, _floor, halt):
+                self._halt = halt
+            def wait_ready(self):
+                self._halt("dgx2: MemAvailable 1.00 GiB fell below floor")
+            def check(self): pass
+            def thermal_summary(self): return {}
+            def close(self): return {}
+
+        class NeverSpawnChild:
+            def __init__(self, *args, **kwargs):
+                spawned.append(args)
+            def poll(self): return None
+            def wait(self, timeout=None): return 0
+
+        code, conditions = self._run_suite_case(PreHaltWatch, NeverSpawnChild)
+        self.assertEqual(code, spark.SUITE_FAILED)
+        self.assertEqual(spawned, [])
+        self.assertEqual(conditions["halted"], "dgx2: MemAvailable 1.00 GiB fell below floor")
+
+    def test_interrupted_suite_signals_child_once_even_with_concurrent_memory_halt(self) -> None:
+        signals: list[int] = []
+        watch_holder: dict = {}
+
+        class RunningWatch:
+            def __init__(self, _nodes, _floor, halt):
+                watch_holder["halt"] = halt
+            def wait_ready(self): pass
+            def check(self): pass
+            def thermal_summary(self): return {}
+            def close(self): return {}
+
+        class InterruptChild:
+            def __init__(self, *args, **kwargs):
+                self._wait_calls = 0
+                self._done = False
+                # MemoryWatch fires halt() while Popen is constructing, before
+                # child["process"] is stored; the child must still be signaled once.
+                watch_holder["halt"]("dgx3: thermal ceiling")
+            def poll(self):
+                return 130 if self._done else None
+            def send_signal(self, sig):
+                signals.append(sig)
+            def wait(self, timeout=None):
+                self._wait_calls += 1
+                if self._wait_calls == 1:
+                    raise KeyboardInterrupt()
+                self._done = True
+                return -2
+
+        code, conditions = self._run_suite_case(RunningWatch, InterruptChild)
+        self.assertEqual(code, spark.SUITE_FAILED)
+        self.assertEqual(signals, [spark.signal.SIGINT])
+        self.assertEqual(conditions["halted"], "dgx3: thermal ceiling")
+
+    def test_suite_polls_memory_check_and_halts_on_telemetry_loss(self) -> None:
+        signals: list[int] = []
+
+        class DropWatch:
+            def __init__(self, _nodes, _floor, halt):
+                self._halt = halt
+                self._checks = 0
+            def wait_ready(self): pass
+            def check(self):
+                self._checks += 1
+                raise spark.BenchAbort("dgx4: memory telemetry stopped reporting")
+            def thermal_summary(self): return {}
+            def close(self): return {}
+
+        class SlowChild:
+            def __init__(self, *args, **kwargs):
+                self._signaled = False
+            def poll(self):
+                return -2 if self._signaled else None
+            def send_signal(self, sig):
+                signals.append(sig)
+                self._signaled = True
+            def wait(self, timeout=None):
+                if not self._signaled:
+                    raise subprocess.TimeoutExpired(["sonar"], timeout or 1.0)
+                return -2
+
+        code, conditions = self._run_suite_case(DropWatch, SlowChild)
+        self.assertEqual(code, spark.SUITE_FAILED)
+        self.assertEqual(signals, [spark.signal.SIGINT])
+        self.assertEqual(conditions["halted"], "dgx4: memory telemetry stopped reporting")
+
+
 if __name__ == "__main__":
     unittest.main()
