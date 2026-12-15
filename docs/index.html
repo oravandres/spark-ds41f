@@ -10,7 +10,7 @@
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://switchle.ss/">
   <meta property="og:site_name" content="switchless">
-  <meta property="og:image" content="https://switchle.ss/og.png?v=966a268bbf">
+  <meta property="og:image" content="https://switchle.ss/og.png?v=3ce97e4bad">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="2400">
   <meta property="og:image:height" content="1260">
@@ -18,7 +18,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="switchless* · DeepSeek V4.1 Flash on DGX Spark">
   <meta name="twitter:description" content="Native weights, a million tokens of context, correctness first, then speed. No switch required.*">
-  <meta name="twitter:image" content="https://switchle.ss/og.png?v=966a268bbf">
+  <meta name="twitter:image" content="https://switchle.ss/og.png?v=3ce97e4bad">
   <meta name="theme-color" content="#0f0d0b">
   <link rel="icon" type="image/png" href="logo.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -13163,9 +13163,28 @@ bin/spark --cluster-config config/cluster.json \
     "glp-specialized-unsteered-cudagraphs",
     "sink-sampled-shard-candidates"
   ],
+  "carryover_qualified_shapes": {
+    "pp2-tp2-ring": "spark-ds41f-1209",
+    "pp2-tp2-switched": "spark-ds41f-1209",
+    "pp2-tp3-switched": "spark-ds41f-1209",
+    "tp1": "spark-ds41f-1209",
+    "tp2-direct": "spark-ds41f-1209",
+    "tp2-switched": "spark-ds41f-1209",
+    "tp3-switched": "spark-ds41f-1209",
+    "tp3-triangle": "spark-ds41f-1209",
+    "tp3-triangle-4k": "spark-ds41f-1209",
+    "tp4-ring": "spark-ds41f-1209",
+    "tp4-switched": "spark-ds41f-1209",
+    "tp5-switched": "spark-ds41f-1209",
+    "tp6-switched": "spark-ds41f-1209",
+    "tp7-switched": "spark-ds41f-1209",
+    "tp8-switched": "spark-ds41f-1209"
+  },
+  "configured_shape_count": 16,
   "container_name": "spark-ds41f",
   "default_shape": "tp4-ring",
   "drafts": 5,
+  "freshly_qualified_shapes": [],
   "glp": null,
   "hosts": {
     "boot_default": "7.0.0-1019-nvidia-64k; 7.0.0-1019-nvidia retained",
@@ -13198,6 +13217,7 @@ bin/spark --cluster-config config/cluster.json \
   "promoted_baseline": "2026-12-14-spark-ds41f-1214",
   "promoted_date": "2026-12-14",
   "promoted_short": "spark-ds41f-1214",
+  "qualified_shape_count": 15,
   "runtime_choices": {
     "blast_radius_and_api": "warp-wide non-finite router quarantine (no device_assert context poison), SinkOutcome.CORRUPTED per-request quarantine without prefix-cache pollution, recurrent LayerProgress guard, sticky-error-safe pool teardown, CustomTool/OpenResponses normalization, and 544/272-row structured-output bitmasks",
     "chat_template_defaults": "none: thinking is the default when a request names neither key; token-provenance DSML, prompt hygiene (no empty <think><\/think> blocks), headless parameter recovery, and forced-tool provenance",
@@ -29811,6 +29831,9 @@ bin/spark --cluster-config config/cluster.json \
       "vllm_patch_head": "",
       "vllm_tree": ""
     }
+  ],
+  "unqualified_shapes": [
+    "pp2-tp4-switched"
   ],
   "upstreams": [
     {

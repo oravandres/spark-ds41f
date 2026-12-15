@@ -62,7 +62,7 @@ repository. Every one is an error unless marked **warn**.
 | Memory guards | a guard value is missing or not positive; the startup guard is not larger than the steady guard; `host.memguard_warn_gib` is not a non-negative integer, or is not 0 and not larger than the steady guard; `host.defragment_before_start` is set but is not true or false |
 | Deployment | `repository`, `path`, `ready_url` or `ready_timeout_seconds` is empty; `launch_enabled` is not true or false |
 | Sources | a revision is not a full commit SHA; a tracking ref or upstream is missing; a patch series or patch file is missing; a patch set's fingerprint differs from the source manifest |
-| Image identity | the image's expected tree labels do not match the source manifest; a sparknet transport runs on an image without sparknet; a sparknet configuration that pins no GID slot runs on a sparknet before 0.5.0 |
+| Image identity | the image's `expected_labels` (`vllm.tree`, `tilelang.tree`, `nccl.tree`, `sparknet.tree`, and `spark_ds41.tree` when present in the lock) do not match the source manifest; a sparknet transport runs on an image without sparknet; a sparknet configuration that pins no GID slot runs on a sparknet before 0.5.0 |
 | GLP steering | a `glp` field is malformed: `repo` is not `<owner>/<name>`, `revision` not a full commit SHA, `file` not a `.gguf` name, `sha256` not 64 hex digits; `glp.served_model_name` is not served exactly once after the first `--served-model-name` (the first is the stock model every tool and probe uses); `WEIGHTLESS_STEER_*` is set without a `glp` block |
 | Secrets | a tracked file is named `.env`, `id_rsa`, `id_ed25519` or `credentials.json`, or ends in `.pem`, `.key`, `.local.env` or `.local.json` |
 | Watchlist | **warn**: `docs/inspiration.md` is missing, or a watched reference is absent from it |
@@ -196,12 +196,11 @@ engine, the stock model name included. A refusal is an error naming the image, t
 file's `glp.spec_version` and `glp.hook_point`, and the reader's reason. The check is
 skipped when the head lacks the image; the image checks report that.
 
-### Loop adapter and `--download`
+### Artifact downloads (`--download`)
 
-A profile with a `loop` block follows the same contract for the `AC7.1` loop adapter (`JordiHugging/spark-ds41f-loop-adapter` `checkpoints/adapter-candidate-7.1`, mounted read-only at `/loop` and served as `deepseek-v4.1-flash-looping` beside stock and `deepseek-v4.1-flash-weightless`):
-- An absent adapter directory on any node emits one warning and omits the `loop` block across every rank without reporting config drift.
-- A present directory with a missing file or a sha256 mismatch against `loop.files` is an error, and on the head the profile image's `python3 -m spark_ds41.model.loop /loop` reader validates the manifest and tensors without a GPU or network.
-- `bin/spark doctor` remains read-only by default. Passing `bin/spark doctor --download` checks free disk space on each configured node, downloads any missing `1209` model snapshot, `GLP-27` vector, or `AC7.1` loop adapter files into `{home}/.cache/huggingface/hub`, and verifies every shard and pinned sha256 digest.
+`bin/spark doctor` remains read-only by default. Passing `bin/spark doctor --download` downloads missing pinned artifacts into `{home}/.cache/huggingface/hub` on each configured node and re-checks them:
+- **Configured model snapshot** (when `models` is present): checks free disk space (`>= 220 GiB` under `~/.cache`), downloads the selected `model` revision via `hf download`, and re-runs the snapshot check (`config.json`, non-dangling symlinks, and presence of every shard listed in the index — names and sizes only; model weight shards are not sha256-hashed).
+- **Optional GLP steering vector** (only when the profile defines a `glp` block): checks free disk space (`>= 1 GiB`), downloads the pinned `.gguf` revision via `hf download`, verifies its pinned `glp.sha256` digest, and runs the image's GLP reader on the head node. Profiles without a `glp` block (including the stock `spark-ds41f-1214` default) download no steering file.
 
 ### CPU pinning
 

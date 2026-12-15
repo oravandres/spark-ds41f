@@ -134,7 +134,7 @@ before tuning anything on this basis.
 ## Next release
 
 <!-- BEGIN GENERATED: next-release-status -->
-Production is **spark-ds41f-1214** (`manifests/baselines/2026-12-14-spark-ds41f-1214.json`, image `spark-ds41f:1214`), promoted 2026-12-14 on `tp4-ring` ([release record](experiments/2026-10-26-spark-ds41f-candidate/README.md), [suite reference](manifests/suites/2026-12-09-spark-ds41f-1209-tp4/)). `tp3-triangle`'s current qualified reference is **spark-ds41f-1209** ([suite reference](manifests/suites/2026-12-09-spark-ds41f-1209-tp3/)); qualifying `spark-ds41f-1214`'s image on the triangle at its 6,144-token prefill budget is queued once the three-node triangle is cabled (#668).
+Production is **spark-ds41f-1214** (`manifests/baselines/2026-12-14-spark-ds41f-1214.json`, image `spark-ds41f:1214`), promoted 2026-12-14 across 16 configured hardware shapes (15 hardware-qualified via recorded `spark-ds41f-1209` carryover references; `pp2-tp4-switched` is configured-only and requires `--unqualified-shape`): `tp4-ring` ([suite reference](manifests/suites/2026-12-09-spark-ds41f-1209-tp4/)), `tp3-triangle` ([suite reference](manifests/suites/2026-12-09-spark-ds41f-1209-tp3/)) ([release record](experiments/2026-10-26-spark-ds41f-candidate/README.md)).
 <!-- END GENERATED: next-release-status -->
 
 Open after `1120`:

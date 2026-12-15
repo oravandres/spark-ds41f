@@ -746,11 +746,32 @@ def collect_manifest_data() -> dict[str, Any]:
             }
         )
 
+    unqualified_shapes = [s["name"] for s in shapes_info if not s["benchmark_reference"]]
+    promoted_short = _short_release_name(promoted_stem)
+    freshly_qualified_shapes = [
+        s["name"]
+        for s in shapes_info
+        if s["benchmark_reference"] and s["qualified_release"] == promoted_short
+    ]
+    carryover_qualified_shapes = {
+        s["name"]: s["qualified_release"]
+        for s in shapes_info
+        if s["benchmark_reference"] and s["qualified_release"] != promoted_short
+    }
+    prev_baseline = promoted_manifest.get("previous_baseline")
+
     return {
         "promoted_baseline": promoted_stem,
-        "promoted_short": _short_release_name(promoted_stem),
+        "promoted_short": promoted_short,
         "promoted_date": _baseline_date(promoted_stem),
+        "previous_baseline": prev_baseline,
+        "previous_short": _short_release_name(prev_baseline) if prev_baseline else None,
         "default_shape": cluster["default_shape"],
+        "configured_shape_count": len(shapes_info),
+        "qualified_shape_count": len(shapes_info) - len(unqualified_shapes),
+        "unqualified_shapes": unqualified_shapes,
+        "freshly_qualified_shapes": freshly_qualified_shapes,
+        "carryover_qualified_shapes": carryover_qualified_shapes,
         "container_name": cluster["container"]["name"],
         "image_tag": cluster["container"]["image"],
         "image_id": promoted_manifest["image_id"],
@@ -783,6 +804,156 @@ def collect_manifest_data() -> dict[str, Any]:
         "benchmarks": benchmarks,
         "timeline": timeline,
     }
+
+
+FROZEN_UNQUALIFIED_ARM_OVERRIDES: dict[str, frozenset[str]] = {
+    "2026-11-26-spark-ds41f-1126": frozenset(("pp2-tp2-switched", "pp2-tp3-switched", "pp2-tp4-switched")),
+    "2026-12-09-spark-ds41f-1209": frozenset(("pp2-tp4-switched",)),
+    "2026-12-14-spark-ds41f-1214": frozenset(("pp2-tp4-switched",)),
+}
+
+
+def qualification_record_problems(
+    manifest_name: str,
+    manifest: dict[str, Any],
+    recipe_data: dict[str, Any],
+    *,
+    root: Path = ROOT,
+    frozen_overrides: dict[str, frozenset[str]] = FROZEN_UNQUALIFIED_ARM_OVERRIDES,
+) -> list[str]:
+    """Validate shape qualification receipts and enforce evidence for new baselines."""
+    problems: list[str] = []
+    allowed_unqualified = frozen_overrides.get(manifest_name, frozenset())
+    shapes = recipe_data.get("shapes", {})
+    qualified_arms = manifest.get("qualified_arms", {})
+
+    for shape_name in sorted(shapes):
+        entry = recipe.shape_entry(recipe_data, shape_name)
+        ref = entry.get("benchmark_reference")
+        if not ref:
+            if shape_name in qualified_arms and shape_name not in allowed_unqualified:
+                problems.append(
+                    f"{manifest_name}: {shape_name} is listed in qualified_arms without a benchmark_reference receipt"
+                )
+            continue
+
+        ref_path = root / ref
+        if not ref_path.exists():
+            problems.append(f"{manifest_name}: {shape_name} benchmark_reference is missing: {ref}")
+            continue
+
+        target_file = ref_path / "suite.json" if ref_path.is_dir() else ref_path
+        if not target_file.is_file():
+            problems.append(f"{manifest_name}: {shape_name} receipt is missing: {target_file.relative_to(root)}")
+            continue
+        raw_text = target_file.read_text(encoding="utf-8")
+        if not raw_text.strip():
+            problems.append(f"{manifest_name}: {shape_name} receipt is empty: {ref}")
+            continue
+        try:
+            receipt = json.loads(raw_text)
+        except ValueError as error:
+            problems.append(f"{manifest_name}: {shape_name} receipt is malformed JSON ({ref}): {error}")
+            continue
+        if not isinstance(receipt, dict):
+            problems.append(f"{manifest_name}: {shape_name} receipt is not a JSON object: {ref}")
+            continue
+
+        ident = (
+            (receipt.get("metadata") or {}).get("identity")
+            if ref_path.is_dir()
+            else receipt.get("identity")
+        ) or {}
+        if isinstance(ident, dict):
+            resolved = recipe.resolve(recipe_data, shape_name)
+            expected_nodes = int(entry["nodes"])
+            expected_transport = resolved.get("fabric", {}).get("transport")
+            raw_nodes = ident.get("nodes")
+            actual_nodes = len(raw_nodes) if isinstance(raw_nodes, (dict, list)) else raw_nodes
+            actual_transport = ident.get("transport")
+            if actual_nodes is not None and actual_nodes != expected_nodes:
+                problems.append(
+                    f"{manifest_name}: {shape_name} receipt node-count mismatch "
+                    f"(expected {expected_nodes}, got {actual_nodes} in {ref})"
+                )
+            if actual_transport is not None and actual_transport != expected_transport:
+                problems.append(
+                    f"{manifest_name}: {shape_name} receipt transport mismatch "
+                    f"(expected {expected_transport!r}, got {actual_transport!r} in {ref})"
+                )
+
+    boots = manifest.get("comparison_boots")
+    if boots is not None and (isinstance(boots, bool) or not isinstance(boots, int) or boots < 2):
+        problems.append(
+            f"{manifest_name}: a new release comparison requires at least 2 boots (got {boots!r})"
+        )
+    return problems
+
+
+def _qualification_status_sentence(data: dict[str, Any]) -> str:
+    configured = data["configured_shape_count"]
+    qualified = data["qualified_shape_count"]
+    unqualified = data["unqualified_shapes"]
+    fresh = data["freshly_qualified_shapes"]
+    carry = data["carryover_qualified_shapes"]
+    unq_text = (
+        f"; {', '.join(f'`{s}`' for s in unqualified)} "
+        f"{'is' if len(unqualified) == 1 else 'are'} configured-only and require{'s' if len(unqualified) == 1 else ''} "
+        "`--unqualified-shape`"
+        if unqualified
+        else ""
+    )
+    if fresh and not carry:
+        return f"{configured} configured hardware shapes ({qualified} freshly hardware-qualified on `{data['promoted_short']}`{unq_text})"
+    if carry and not fresh:
+        sources = sorted(set(carry.values()))
+        return (
+            f"{configured} configured hardware shapes ({qualified} hardware-qualified via recorded "
+            f"{', '.join(f'`{r}`' for r in sources)} carryover references{unq_text})"
+        )
+    sources = sorted(set(carry.values()))
+    return (
+        f"{configured} configured hardware shapes ({qualified} hardware-qualified: "
+        f"{len(fresh)} freshly on `{data['promoted_short']}` and {len(carry)} carried over from "
+        f"{', '.join(f'`{r}`' for r in sources)}{unq_text})"
+    )
+
+
+def render_readme_baseline_lead(data: dict[str, Any]) -> str:
+    promoted = data["promoted_baseline"]
+    return (
+        f"The promoted baseline is "
+        f"[manifests/baselines/{promoted}.json](manifests/baselines/{promoted}.json), covering "
+        f"{_qualification_status_sentence(data)} "
+        f"([docs/switched-qualification.md](docs/switched-qualification.md))."
+    )
+
+
+def render_current_state_header(data: dict[str, Any]) -> str:
+    promoted = data["promoted_baseline"]
+    short = data["promoted_short"]
+    model_name = data["model_repo"].rsplit("/", 1)[-1]
+    prev_short = data.get("previous_short")
+    rollback = (
+        f" `{prev_short}` (frozen in [releases/{prev_short}](../releases/{prev_short}/)) is the rollback."
+        if prev_short
+        else ""
+    )
+    caveat = ""
+    if data["unqualified_shapes"]:
+        unq_list = ", ".join(f"`{s}`" for s in data["unqualified_shapes"])
+        caveat = (
+            f" Note: although the frozen baseline manifest lists {unq_list} under `qualified_arms`, "
+            f"`config/cluster.json` omits `benchmark_reference` for {unq_list} and it remains unqualified."
+        )
+    return (
+        f"Production is **{short}** ([config/cluster.json](../config/cluster.json), frozen in "
+        f"[releases/{short}](../releases/{short}/)), serving {model_name} (revision `{data['model_revision']}`) "
+        f"across {_qualification_status_sentence(data)} (`{data['default_shape']}` default). "
+        f"It was promoted {data['promoted_date']} as "
+        f"[`{promoted}`](../manifests/baselines/{promoted}.json) on image `{data['image_tag']}` "
+        f"(built as `{data['built_as']}`, `{data['image_id'][:19]}`).{caveat}{rollback}"
+    )
 
 
 def render_readme_current_baseline(data: dict[str, Any]) -> str:
@@ -981,6 +1152,10 @@ def render_current_state_active_settings(data: dict[str, Any]) -> str:
             f"`{data['promoted_baseline']}` (`{data['promoted_short']}`, frozen in `releases/{data['promoted_short']}/`); default shape `{data['default_shape']}`",
         ),
         (
+            "Configured vs qualified shapes",
+            _qualification_status_sentence(data),
+        ),
+        (
             "Served models",
             (
                 f"`{data['served_models'][0]}` (`{data['model_repo']}`, revision `{data['model_revision']}`) and per-request GLP-steered `{data['served_models'][1]}` (`{data['glp']['repo']}`, revision `{data['glp']['revision'][:8]}`)"
@@ -1119,13 +1294,21 @@ def render_todo_next_release_status(data: dict[str, Any]) -> str:
     shapes = {s["name"]: s for s in data["shapes"]}
     tp4 = shapes["tp4-ring"]
     tp3 = shapes["tp3-triangle"]
+    if not data["freshly_qualified_shapes"] and data["carryover_qualified_shapes"]:
+        return (
+            f"Production is **{data['promoted_short']}** (`manifests/baselines/{data['promoted_baseline']}.json`, "
+            f"image `{data['image_tag']}`), promoted {data['promoted_date']} across "
+            f"{_qualification_status_sentence(data)}: `tp4-ring` ([suite reference]({tp4['benchmark_reference']}/)), "
+            f"`tp3-triangle` ([suite reference]({tp3['benchmark_reference']}/)) "
+            f"([release record](experiments/2026-10-26-spark-ds41f-candidate/README.md))."
+        )
     if tp3["qualified_release"] == data["promoted_short"]:
         return (
             f"Production is **{data['promoted_short']}** (`manifests/baselines/{data['promoted_baseline']}.json`, "
-            f"image `{data['image_tag']}`), promoted {data['promoted_date']} across all {len(data['shapes'])} shapes: "
+            f"image `{data['image_tag']}`), promoted {data['promoted_date']} across "
+            f"{_qualification_status_sentence(data)}: "
             f"`tp4-ring` ([suite reference]({tp4['benchmark_reference']}/)), "
-            f"`tp3-triangle` ([suite reference]({tp3['benchmark_reference']}/)), "
-            f"`tp3-triangle-4k`, `tp2-direct`, `tp1`, and `tp2-switched`..`tp8-switched` "
+            f"`tp3-triangle` ([suite reference]({tp3['benchmark_reference']}/)) "
             f"([release record](experiments/2026-10-26-spark-ds41f-candidate/README.md))."
         )
     return (
@@ -1305,6 +1488,11 @@ def _render_site(data: dict[str, Any]) -> tuple[str, str]:
         "promoted_short": data["promoted_short"],
         "promoted_date": data["promoted_date"],
         "default_shape": data["default_shape"],
+        "configured_shape_count": data["configured_shape_count"],
+        "qualified_shape_count": data["qualified_shape_count"],
+        "unqualified_shapes": data["unqualified_shapes"],
+        "freshly_qualified_shapes": data["freshly_qualified_shapes"],
+        "carryover_qualified_shapes": data["carryover_qualified_shapes"],
         "container_name": data["container_name"],
         "image_tag": data["image_tag"],
         "image_id": data["image_id"],
@@ -1354,6 +1542,7 @@ def render_targets(data: dict[str, Any]) -> dict[Path, str]:
     readme_text = _replace_markers(
         readme_path.read_text(),
         {
+            "current-baseline-lead": render_readme_baseline_lead(data),
             "current-baseline-summary": render_readme_current_baseline(data),
             "performance-summary": render_readme_performance_summary(data),
         },
@@ -1362,6 +1551,7 @@ def render_targets(data: dict[str, Any]) -> dict[Path, str]:
     current_state_text = _replace_markers(
         current_state_path.read_text(),
         {
+            "current-release-header": render_current_state_header(data),
             "active-settings": render_current_state_active_settings(data),
         },
         "docs/current-state.md",

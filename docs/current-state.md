@@ -1,7 +1,10 @@
 # Current state
 
-Production is **spark-ds41f-1209** ([config/cluster.json](../config/cluster.json), frozen in
-[releases/spark-ds41f-1209](../releases/spark-ds41f-1209/)), serving DeepSeek-V4.1-Flash-1017 across
+<!-- BEGIN GENERATED: current-release-header -->
+Production is **spark-ds41f-1214** ([config/cluster.json](../config/cluster.json), frozen in [releases/spark-ds41f-1214](../releases/spark-ds41f-1214/)), serving DeepSeek-V4.1-Flash-1214 (revision `8108c1f4`) across 16 configured hardware shapes (15 hardware-qualified via recorded `spark-ds41f-1209` carryover references; `pp2-tp4-switched` is configured-only and requires `--unqualified-shape`) (`tp4-ring` default). It was promoted 2026-12-14 as [`2026-12-14-spark-ds41f-1214`](../manifests/baselines/2026-12-14-spark-ds41f-1214.json) on image `spark-ds41f:1214` (built as `spark-ds41f:candidate-83-r2`, `sha256:a4d0e6fc7abd`). Note: although the frozen baseline manifest lists `pp2-tp4-switched` under `qualified_arms`, `config/cluster.json` omits `benchmark_reference` for `pp2-tp4-switched` and it remains unqualified. `spark-ds41f-1209` (frozen in [releases/spark-ds41f-1209](../releases/spark-ds41f-1209/)) is the rollback.
+<!-- END GENERATED: current-release-header -->
+
+Before spark-ds41f-1214, production was **spark-ds41f-1209** ([releases/spark-ds41f-1209](../releases/spark-ds41f-1209/)), serving DeepSeek-V4.1-Flash-1017 across
 16 configured hardware shapes (`tp4-ring` by default on `dgx1..dgx4`; 15 shapes freshly qualified
 across `dgx1..dgx4` and `spark-0009..spark-0016` — `tp1`, `tp2-direct`, `tp2-switched`,
 `tp3-triangle`, `tp3-triangle-4k`, `tp3-switched`, `tp4-ring`, `tp4-switched`, `tp5-switched`,
@@ -396,6 +399,7 @@ rollback.
 | Setting | Active value |
 | --- | --- |
 | Promoted baseline | `2026-12-14-spark-ds41f-1214` (`spark-ds41f-1214`, frozen in `releases/spark-ds41f-1214/`); default shape `tp4-ring` |
+| Configured vs qualified shapes | 16 configured hardware shapes (15 hardware-qualified via recorded `spark-ds41f-1209` carryover references; `pp2-tp4-switched` is configured-only and requires `--unqualified-shape`) |
 | Served models | `deepseek-v4.1-flash` (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, revision `8108c1f4`; GLP steering disabled until a matching steering vector is qualified) |
 | Kernel backend | TileLang only (`kernel_backend: tilelang`, vLLM 0493-0496): TileLang 0.1.16+snapshot.b3c346747ec63de0886d906edb2b761e77de68b9 (`272ad5ca`), sparknet 0.6.0 (`515b4438`) one-shot RoCE collectives; every serving kernel is TileLang including the vision tower, CED row selection, RoPE, compressor, KV writers, Engram gate/hash/gather, sparse MLA, WO projection, drafter context-KV, sampling and block verification |
 | Sources | Canonical `vllm-project/vllm` `f07ca063` + `experiments/2026-10-26-spark-ds41f-candidate/candidate-83/vllm/series` (24 patches, patch head `596a7f5a`, tree `4b234236`) + `packages/spark_ds41`, TileLang 0.1.16+snapshot.b3c346747ec63de0886d906edb2b761e77de68b9 (14 patches), sparknet 0.6.0 (2 patches), NCCL 2.32.3 (4 patches, tree `bae6b6ad`); direct checkpoint loader (`--load-format direct`, `VLLM_PLUGINS` empty) |

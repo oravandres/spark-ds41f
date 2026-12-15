@@ -231,6 +231,127 @@ class ReleaseTest(unittest.TestCase):
                 self.assertIn("c1", rec["runs"], s["name"])
                 self.assertTrue(rec["prefill"], f"missing prefill points for {s['name']}")
 
+    def test_active_release_headers_and_doctor_docs_match_code(self):
+        """Production release headers stay derived from manifests and doctor.md matches actual checks."""
+        production = load("config/cluster.json")
+        promoted = production["promoted_baseline"]
+        short_name = render_docs._short_release_name(promoted)
+
+        current_state = (ROOT / "docs/current-state.md").read_text(encoding="utf-8")
+        lead_match = re.search(r"Production is \*\*([^\*]+)\*\*", current_state)
+        self.assertIsNotNone(lead_match, "docs/current-state.md must state active production release")
+        self.assertEqual(lead_match.group(1), short_name)
+        self.assertIn("<!-- BEGIN GENERATED: current-release-header -->", current_state)
+
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        baseline_sec = readme.split("## Current baseline", 1)[1].split("## Performance", 1)[0]
+        self.assertIn(f"manifests/baselines/{promoted}.json", baseline_sec)
+        self.assertIn("<!-- BEGIN GENERATED: current-baseline-lead -->", baseline_sec)
+        history_sec = readme.split("## Release history", 1)[1]
+        self.assertIn(f"**{short_name}** *(production)*", history_sec)
+
+        doctor_doc = (ROOT / "docs/doctor.md").read_text(encoding="utf-8")
+        for obsolete in ("AC7.1", "deepseek-v4.1-flash-looping", "spark_ds41.model.loop", "### Loop adapter"):
+            self.assertNotIn(obsolete, doctor_doc, f"docs/doctor.md still documents removed feature {obsolete!r}")
+        self.assertNotIn(
+            "verifies every shard and pinned sha256 digest",
+            doctor_doc,
+            "docs/doctor.md must not claim model shards are sha256-hashed",
+        )
+
+    def test_configured_vs_qualified_shapes_and_qualification_record_validation(self):
+        """Report configured offline shapes separately from hardware-qualified shapes and validate receipts."""
+        data = render_docs.collect_manifest_data()
+        self.assertEqual(data["configured_shape_count"], 16)
+        self.assertEqual(data["qualified_shape_count"], 15)
+        self.assertEqual(data["unqualified_shapes"], ["pp2-tp4-switched"])
+        self.assertEqual(len(data["carryover_qualified_shapes"]), 15)
+
+        # Current frozen releases pass qualification validation with documented carryovers/override preserved.
+        for name, manifest in self.releases.items():
+            frozen = load(manifest["recipe"])
+            with self.subTest(release=name):
+                self.assertEqual(render_docs.qualification_record_problems(name, manifest, frozen), [])
+
+        # Synthetic new baseline checks: missing, empty, mismatched receipts, unqualified shape in qualified_arms,
+        # and < 2 boots for a new release comparison must all be rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            prod = load("config/cluster.json")
+            base_manifest = json.loads(json.dumps(self.releases[prod["promoted_baseline"]]))
+            base_manifest["captured_at"] = "20261220T120000Z"
+            base_manifest["qualified_arms"] = {"tp4-ring": base_manifest["qualified_arms"]["tp4-ring"]}
+            new_recipe = json.loads(json.dumps(prod))
+            new_recipe["shapes"] = {
+                "tp4-ring": recipe.shape_entry(prod, "tp4-ring"),
+                "pp2-tp4-switched": recipe.shape_entry(prod, "pp2-tp4-switched"),
+            }
+
+            # 1. Missing receipt
+            bad_missing = json.loads(json.dumps(new_recipe))
+            bad_missing["shapes"]["tp4-ring"]["benchmark_reference"] = "manifests/benchmarks/does-not-exist.json"
+            probs = render_docs.qualification_record_problems(
+                "2026-12-20-spark-ds41f-1220", base_manifest, bad_missing, root=tmp_root
+            )
+            self.assertTrue(any("missing" in p for p in probs), probs)
+
+            # 2. Empty receipt file
+            empty_rel = "manifests/benchmarks/empty.json"
+            (tmp_root / empty_rel).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_root / empty_rel).write_text("", encoding="utf-8")
+            bad_empty = json.loads(json.dumps(new_recipe))
+            bad_empty["shapes"]["tp4-ring"]["benchmark_reference"] = empty_rel
+            probs = render_docs.qualification_record_problems(
+                "2026-12-20-spark-ds41f-1220", base_manifest, bad_empty, root=tmp_root
+            )
+            self.assertTrue(any("empty" in p for p in probs), probs)
+
+            # 3. Mismatched node count / transport receipt
+            mismatch_rel = "manifests/benchmarks/wrong-shape.json"
+            (tmp_root / mismatch_rel).write_text(
+                json.dumps({"identity": {"nodes": 3, "transport": "oneshot-direct", "kernel_backend": "tilelang"}}),
+                encoding="utf-8",
+            )
+            bad_mismatch = json.loads(json.dumps(new_recipe))
+            bad_mismatch["shapes"]["tp4-ring"]["benchmark_reference"] = mismatch_rel
+            probs = render_docs.qualification_record_problems(
+                "2026-12-20-spark-ds41f-1220", base_manifest, bad_mismatch, root=tmp_root
+            )
+            self.assertTrue(any("mismatch" in p for p in probs), probs)
+
+            # 4. Counting pp2-tp4-switched in qualified_arms without a receipt in a new baseline
+            valid_rel = "manifests/benchmarks/tp4-ok.json"
+            (tmp_root / valid_rel).write_text(
+                json.dumps({"identity": {"nodes": 4, "transport": "oneshot-ring4", "kernel_backend": "tilelang"}}),
+                encoding="utf-8",
+            )
+            good_recipe = json.loads(json.dumps(new_recipe))
+            good_recipe["shapes"]["tp4-ring"]["benchmark_reference"] = valid_rel
+            bad_qual = json.loads(json.dumps(base_manifest))
+            bad_qual["qualified_arms"]["pp2-tp4-switched"] = "experiments/x/pp2-tp4.json"
+            probs = render_docs.qualification_record_problems(
+                "2026-12-20-spark-ds41f-1220", bad_qual, good_recipe, root=tmp_root
+            )
+            self.assertTrue(any("pp2-tp4-switched" in p and "benchmark_reference" in p for p in probs), probs)
+
+            # 5. New release comparison with < 2 boots fails
+            one_boot_manifest = json.loads(json.dumps(base_manifest))
+            one_boot_manifest["comparison_boots"] = 1
+            probs = render_docs.qualification_record_problems(
+                "2026-12-20-spark-ds41f-1220", one_boot_manifest, good_recipe, root=tmp_root
+            )
+            self.assertTrue(any("2 boots" in p for p in probs), probs)
+
+            # Valid new baseline with matching receipt and 2 boots passes cleanly
+            good_manifest = json.loads(json.dumps(base_manifest))
+            good_manifest["comparison_boots"] = 2
+            self.assertEqual(
+                render_docs.qualification_record_problems(
+                    "2026-12-20-spark-ds41f-1220", good_manifest, good_recipe, root=tmp_root
+                ),
+                [],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
