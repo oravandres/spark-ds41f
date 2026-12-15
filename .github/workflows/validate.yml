@@ -67,9 +67,7 @@ jobs:
                 esac
               done
       - name: Validate JSON
-        run: |
-          find config manifests experiments -name '*.json' -print0 \
-            | xargs -0 -n1 python3 -m json.tool >/dev/null
+        run: python3 scripts/validate_ci.py json
       - name: Check manifest-generated docs and GitHub Page
         run: python3 scripts/render_docs.py --check
       - name: Check the pull request's whitespace
@@ -92,8 +90,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
         run: |
-          if [ "$EVENT" != pull_request ] || git diff --name-only HEAD^1 HEAD | grep -qE \
-              '^(patches/|upstreams\.lock\.json$|bin/spark$|experiments/[^/]+/(vllm|nccl[^/]*|tilelang|sparknet)/|experiments/2026-10-03-balanced-policy/)'; then
+          if [ "$EVENT" != pull_request ] || python3 scripts/validate_ci.py patch-trigger --git-diff HEAD^1 HEAD; then
             echo patches=true >> "$GITHUB_OUTPUT"
           else
             echo patches=false >> "$GITHUB_OUTPUT"
