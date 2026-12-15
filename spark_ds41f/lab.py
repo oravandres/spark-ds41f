@@ -69,9 +69,10 @@ import time
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+from ._repo import ensure_scripts_on_path, resolve_repo_root
+
+ROOT = resolve_repo_root(__file__)
+ensure_scripts_on_path(ROOT)
 import spark_ds41f as spark
 from spark_ds41f import functional_evidence, sonar
 _agentx_loader = importlib.machinery.SourceFileLoader("agentx", str(ROOT / "scripts" / "agentx.py"))

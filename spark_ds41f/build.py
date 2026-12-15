@@ -29,9 +29,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 
-ROOT = Path(__file__).resolve().parents[1]
+from ._repo import ensure_scripts_on_path, resolve_repo_root
+
+ROOT = resolve_repo_root(__file__)
 DEFAULT_CLUSTER_CONFIG = "config/cluster.json"
-sys.path.insert(0, str(ROOT / "scripts"))
+ensure_scripts_on_path(ROOT)
 import source_labels
 import kernel_backend
 import kernel_readiness

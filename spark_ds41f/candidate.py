@@ -30,9 +30,10 @@ import time
 from pathlib import Path
 from typing import Callable, Iterable
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT / "scripts") not in sys.path:
-    sys.path.insert(0, str(ROOT / "scripts"))
+from ._repo import ensure_scripts_on_path, resolve_repo_root
+
+ROOT = resolve_repo_root(__file__)
+ensure_scripts_on_path(ROOT)
 import recipe  # noqa: E402  (scripts/recipe.py: the pure overlay and shape resolution)
 
 CANDIDATES = "experiments/2026-10-26-spark-ds41f-candidate"

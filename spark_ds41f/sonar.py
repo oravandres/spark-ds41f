@@ -33,7 +33,9 @@ import tempfile
 import uuid
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from ._repo import resolve_repo_root
+
+ROOT = resolve_repo_root(__file__)
 LOCK = ROOT / "config" / "sonar.json"
 OVERRIDE_ENV = "SPARK_DS41F_SONAR"
 CACHE = ROOT / ".work" / "sonar"
