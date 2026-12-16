@@ -227,7 +227,7 @@ static bool ple_complete(reader_t *reader, unsigned slot, int status, unsigned *
     ple_job_t *job = &reader->plan.jobs[s->job];
     reader->plan.read_calls++;
     if (status == -EAGAIN || status == -EINTR) {
-        if (ple_prepare(reader, slot)) {
+        if (!reader->plan.failure.message[0] && !reader->poisoned && ple_prepare(reader, slot)) {
             (*continued)++;
             return false;
         }
@@ -240,7 +240,7 @@ static bool ple_complete(reader_t *reader, unsigned slot, int status, unsigned *
     reader->plan.read_bytes += (unsigned)status;
     s->done += (unsigned)status;
     if (s->done >= job->expected) {
-        ple_scatter(reader, s->job, s->buffer);
+        if (!reader->plan.failure.message[0]) ple_scatter(reader, s->job, s->buffer);
         return true;
     }
     if (status == 0) {
@@ -249,6 +249,13 @@ static bool ple_complete(reader_t *reader, unsigned slot, int status, unsigned *
                      "short Engram row read at offset %lld: the file ended %u bytes early; the "
                      "checkpoint changed or was truncated",
                      (long long)job->offset, job->expected - s->done);
+        return true;
+    }
+    if (reader->plan.failure.message[0] || reader->poisoned) return true;
+    if ((s->done % PLE_BLOCK) != 0 || s->done >= job->length) {
+        snprintf(reader->plan.failure.message, sizeof(reader->plan.failure.message),
+                 "unaligned partial Engram row read at offset %lld: %u of %u bytes",
+                 (long long)job->offset, s->done, job->length);
         return true;
     }
     if (ple_prepare(reader, slot)) {
@@ -288,6 +295,7 @@ static void ple_uring_run(reader_t *reader) {
             if (result != -EINTR && result != -EAGAIN) {
                 ple_error(reader, "io_uring completion wait", -result);
                 reader->poisoned = true;
+                break;
             }
             continue;
         }
@@ -308,7 +316,7 @@ static void ple_uring_run(reader_t *reader) {
             prepared += ple_prepare_wave(reader, free_count, &next);
         ple_flush(reader, prepared, &outstanding);
     }
-    if (reader->poisoned) {
+    if (reader->poisoned && reader->ring_ready) {
         io_uring_queue_exit(&reader->ring);
         reader->ring_ready = false;
     }
@@ -779,9 +787,10 @@ static void *worker_main(void *arg) {
         pthread_cond_broadcast(&queue.space);
         pthread_mutex_unlock(&queue.mutex);
         pthread_mutex_lock(&job.reader->mutex);
-        bool failed = job.reader->failure.message[0] != 0;
+        bool skip = job.reader->failure.message[0] != 0 ||
+                    __atomic_load_n(&job.reader->closing, __ATOMIC_ACQUIRE);
         pthread_mutex_unlock(&job.reader->mutex);
-        if (!failed) serve(job.reader, job.step);
+        if (!skip) serve(job.reader, job.step);
         free(job.step.early);
         pthread_mutex_lock(&queue.mutex);
         job.reader->pending--;
@@ -794,7 +803,9 @@ static void *worker_main(void *arg) {
 static void release(reader_t *reader) {
     if (!reader) return;
     pthread_mutex_lock(&queue.mutex);
-    __atomic_store_n(&reader->closing, true, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&reader->mutex);
+    __atomic_store_n(&reader->closing, true, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&reader->mutex);
     while (reader->pending) pthread_cond_wait(&queue.idle, &queue.mutex);
     pthread_mutex_unlock(&queue.mutex);
     if (reader->ring_ready) io_uring_queue_exit(&reader->ring);
@@ -941,7 +952,9 @@ static PyObject *py_add(PyObject *self, PyObject *args) {
     failure_t failure = {{0}};
     Py_BEGIN_ALLOW_THREADS
     pthread_mutex_lock(&reader->mutex);
-    if (__atomic_load_n(&reader->started, __ATOMIC_RELAXED)) {
+    if (__atomic_load_n(&reader->closing, __ATOMIC_ACQUIRE)) {
+        error = ECANCELED;
+    } else if (reader->started) {
         error = EBUSY;
     } else {
         reader->plan.failure.message[0] = 0;
@@ -950,6 +963,7 @@ static PyObject *py_add(PyObject *self, PyObject *args) {
     }
     pthread_mutex_unlock(&reader->mutex);
     Py_END_ALLOW_THREADS
+    if (error == ECANCELED) return PyErr_Format(PyExc_RuntimeError, "Engram reader is closed");
     if (error == EBUSY) return PyErr_Format(PyExc_RuntimeError, "Engram sources are fixed once steps run");
     if (failure.message[0]) return PyErr_Format(PyExc_RuntimeError, "%s", failure.message);
     if (error) return PyErr_Format(PyExc_ValueError, "Engram source: %s", strerror(error));
@@ -997,7 +1011,9 @@ static PyObject *py_add_packed(PyObject *self, PyObject *args) {
     failure_t failure = {{0}};
     Py_BEGIN_ALLOW_THREADS
     pthread_mutex_lock(&reader->mutex);
-    if (__atomic_load_n(&reader->started, __ATOMIC_RELAXED)) {
+    if (__atomic_load_n(&reader->closing, __ATOMIC_ACQUIRE)) {
+        error = ECANCELED;
+    } else if (reader->started) {
         error = EBUSY;
     } else {
         reader->plan.failure.message[0] = 0;
@@ -1010,6 +1026,7 @@ static PyObject *py_add_packed(PyObject *self, PyObject *args) {
     }
     pthread_mutex_unlock(&reader->mutex);
     Py_END_ALLOW_THREADS
+    if (error == ECANCELED) return PyErr_Format(PyExc_RuntimeError, "Engram reader is closed");
     if (error == EBUSY) return PyErr_Format(PyExc_RuntimeError, "Engram sources are fixed once steps run");
     if (failure.message[0]) return PyErr_Format(PyExc_RuntimeError, "%s", failure.message);
     if (error) return PyErr_Format(PyExc_ValueError, "Engram packed source: %s", strerror(error));
@@ -1225,6 +1242,8 @@ static PyObject *py_submit(PyObject *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "OIId|Oi", &capsule, &sequence, &count, &wait, &early_object,
                           &has_unknown_arg))
         return NULL;
+    if (!(wait >= 0.0) || wait > 31536000.0)
+        return PyErr_Format(PyExc_ValueError, "Engram submit wait must be a finite non-negative number");
     reader_t *reader = get_reader(capsule);
     if (!reader) return NULL;
     if (count > reader->plan.max_lookups)
@@ -1264,15 +1283,19 @@ static PyObject *py_submit(PyObject *self, PyObject *args) {
         deadline.tv_nsec -= 1000000000L;
     }
     pthread_mutex_lock(&queue.mutex);
+    bool closing = false;
     for (;;) {
         pthread_mutex_lock(&reader->mutex);
         failure = reader->failure;
+        closing = __atomic_load_n(&reader->closing, __ATOMIC_ACQUIRE);
         pthread_mutex_unlock(&reader->mutex);
-        if (failure.message[0] || queue.tail - queue.head < QUEUE) break;
+        if (failure.message[0] || closing || queue.tail - queue.head < QUEUE) break;
         if (pthread_cond_timedwait(&queue.space, &queue.mutex, &deadline) == ETIMEDOUT) break;
     }
     if (!failure.message[0]) {
-        if (queue.tail - queue.head >= QUEUE) {
+        if (closing) {
+            problem = "Engram reader is closed";
+        } else if (queue.tail - queue.head >= QUEUE) {
             problem = "Engram readers fell more than 64 steps behind";
         } else if (!queue.started) {
             pthread_t thread;
@@ -1284,7 +1307,15 @@ static PyObject *py_submit(PyObject *self, PyObject *args) {
             pthread_attr_destroy(&attr);
         }
         if (!problem) {
-            __atomic_store_n(&reader->started, true, __ATOMIC_RELAXED);
+            pthread_mutex_lock(&reader->mutex);
+            if (__atomic_load_n(&reader->closing, __ATOMIC_ACQUIRE)) {
+                problem = "Engram reader is closed";
+            } else {
+                reader->started = true;
+            }
+            pthread_mutex_unlock(&reader->mutex);
+        }
+        if (!problem) {
             queue.jobs[queue.tail % QUEUE] = (job_t){reader, {sequence, count, early, has_unknown, false, submitted}};
             early = NULL;
             queue.tail++;
@@ -1308,6 +1339,8 @@ static PyObject *py_prefetch(PyObject *self, PyObject *args) {
     double wait = 60.0;
     uint64_t submitted = now_ns();
     if (!PyArg_ParseTuple(args, "OO|d", &capsule, &ids_object, &wait)) return NULL;
+    if (!(wait >= 0.0) || wait > 31536000.0)
+        return PyErr_Format(PyExc_ValueError, "Engram prefetch wait must be a finite non-negative number");
     reader_t *reader = get_reader(capsule);
     if (!reader) return NULL;
     Py_buffer view;
@@ -1345,15 +1378,19 @@ static PyObject *py_prefetch(PyObject *self, PyObject *args) {
         deadline.tv_nsec -= 1000000000L;
     }
     pthread_mutex_lock(&queue.mutex);
+    bool closing = false;
     for (;;) {
         pthread_mutex_lock(&reader->mutex);
         failure = reader->failure;
+        closing = __atomic_load_n(&reader->closing, __ATOMIC_ACQUIRE);
         pthread_mutex_unlock(&reader->mutex);
-        if (failure.message[0] || queue.tail - queue.head < QUEUE) break;
+        if (failure.message[0] || closing || queue.tail - queue.head < QUEUE) break;
         if (pthread_cond_timedwait(&queue.space, &queue.mutex, &deadline) == ETIMEDOUT) break;
     }
     if (!failure.message[0]) {
-        if (queue.tail - queue.head >= QUEUE) {
+        if (closing) {
+            problem = "Engram reader is closed";
+        } else if (queue.tail - queue.head >= QUEUE) {
             problem = "Engram readers fell more than 64 steps behind";
         } else if (!queue.started) {
             pthread_t thread;
@@ -1365,7 +1402,15 @@ static PyObject *py_prefetch(PyObject *self, PyObject *args) {
             pthread_attr_destroy(&attr);
         }
         if (!problem) {
-            __atomic_store_n(&reader->started, true, __ATOMIC_RELAXED);
+            pthread_mutex_lock(&reader->mutex);
+            if (__atomic_load_n(&reader->closing, __ATOMIC_ACQUIRE)) {
+                problem = "Engram reader is closed";
+            } else {
+                reader->started = true;
+            }
+            pthread_mutex_unlock(&reader->mutex);
+        }
+        if (!problem) {
             queue.jobs[queue.tail % QUEUE] = (job_t){reader, {0, (uint32_t)total, early, false, true, submitted}};
             early = NULL;
             queue.tail++;

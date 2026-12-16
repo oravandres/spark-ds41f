@@ -1469,3 +1469,28 @@ def test_engram_disk_rows_stage_bounds_and_idempotent_close():
         rows.close()
         assert rows._closed is True
         assert rows._reader is None
+
+
+def test_engram_native_submit_and_prefetch_reject_invalid_wait():
+    """submit() and prefetch() must reject negative, NaN, and infinite wait timeouts
+    before touching the queue or marking the reader started."""
+    rows = EngramDiskRows(
+        device="cuda",
+        table_rows=TABLE_ROWS,
+        shard_start=0,
+        shard_end=TABLE_ROWS,
+        max_lookups=16,
+        columns=TP3_RANK1,
+        cache_rows=16,
+    )
+    try:
+        ids = np.zeros(4, dtype=np.int64)
+        for bad_wait in (-1.0, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="Engram submit wait"):
+                rows.native.submit(rows._reader, 1, 4, bad_wait, None, 1)
+            with pytest.raises(ValueError, match="Engram prefetch wait"):
+                rows.native.prefetch(rows._reader, ids, bad_wait)
+        assert rows.stats()["queued"] == 0
+    finally:
+        rows.close()
+        rows.close()
