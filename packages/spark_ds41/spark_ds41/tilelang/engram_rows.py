@@ -472,6 +472,8 @@ def row_kernel_calls(
             columns,
             *extra,
         ),
+        prepare.call(engram_rows_wait_kernel),
+        prepare.call(engram_rows_release_kernel),
     ]
 
 
