@@ -16,36 +16,47 @@ class BadWordsState:
         self.max_num_reqs = req_states.max_num_reqs
         self.device = req_states.device
 
-        max_total_tokens = envs.VLLM_MAX_BAD_WORDS_TOTAL_TOKENS
-        max_num_bad_words = envs.VLLM_MAX_NUM_BAD_WORDS
+        self.max_total_tokens = envs.VLLM_MAX_BAD_WORDS_TOTAL_TOKENS
+        self.max_num_bad_words = envs.VLLM_MAX_NUM_BAD_WORDS
         # flattened bad word tokens: [max_num_reqs, VLLM_MAX_BAD_WORDS_TOTAL_TOKENS]
         self.bad_word_token_ids = StagedWriteTensor(
-            (self.max_num_reqs, max_total_tokens),
+            (self.max_num_reqs, self.max_total_tokens),
             dtype=torch.int32,
             device=self.device,
         )
         # cumulative offsets of bad words: [max_num_reqs, VLLM_MAX_NUM_BAD_WORDS + 1]
         self.bad_word_offsets = StagedWriteTensor(
-            (self.max_num_reqs, max_num_bad_words + 1),
+            (self.max_num_reqs, self.max_num_bad_words + 1),
             dtype=torch.int32,
             device=self.device,
         )
         # number of bad words per request
         self.num_bad_words = UvaBackedTensor(self.max_num_reqs, dtype=torch.int32)
 
+    def validate_request(self, sampling_params: SamplingParams) -> None:
+        """Validate bad-word counts against allocated buffer capacity."""
+        bad_words_token_ids = sampling_params.bad_words_token_ids
+        if not bad_words_token_ids:
+            return
+        num_bad_words = len(bad_words_token_ids)
+        if num_bad_words > self.max_num_bad_words:
+            raise ValueError(
+                f"Too many bad words: {num_bad_words}. "
+                f"The max number is {self.max_num_bad_words}."
+            )
+        total_tokens = sum(len(bad_word) for bad_word in bad_words_token_ids)
+        if total_tokens > self.max_total_tokens:
+            raise ValueError(
+                f"Too many total bad word tokens: {total_tokens}. "
+                f"The max is {self.max_total_tokens}."
+            )
+
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
+        self.validate_request(sampling_params)
         bad_words_token_ids = sampling_params.bad_words_token_ids
         if not bad_words_token_ids:
             self.num_bad_words.np[req_idx] = 0
             return
-
-        num_bad_words = len(bad_words_token_ids)
-        max_num_bad_words = envs.VLLM_MAX_NUM_BAD_WORDS
-        if num_bad_words > max_num_bad_words:
-            raise ValueError(
-                f"Too many bad words: {num_bad_words}. "
-                f"The max number is {max_num_bad_words}."
-            )
 
         # Flatten bad words and compute offsets
         flattened_tokens: list[int] = []
@@ -54,17 +65,10 @@ class BadWordsState:
             flattened_tokens.extend(bad_word)
             offsets.append(len(flattened_tokens))
 
-        max_total_tokens = envs.VLLM_MAX_BAD_WORDS_TOTAL_TOKENS
-        if len(flattened_tokens) > max_total_tokens:
-            raise ValueError(
-                f"Too many total bad word tokens: {len(flattened_tokens)}. "
-                f"The max is {max_total_tokens}."
-            )
-
         # Stage writes
         self.bad_word_token_ids.stage_write(req_idx, 0, flattened_tokens)
         self.bad_word_offsets.stage_write(req_idx, 0, offsets)
-        self.num_bad_words.np[req_idx] = num_bad_words
+        self.num_bad_words.np[req_idx] = len(bad_words_token_ids)
 
     def apply_staged_writes(self) -> None:
         self.num_bad_words.copy_to_uva()

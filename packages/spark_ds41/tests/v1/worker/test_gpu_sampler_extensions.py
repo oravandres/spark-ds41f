@@ -1528,3 +1528,72 @@ def test_single_collective_multirank_shard_verification_and_sampling(
         torch.accelerator.synchronize()
         assert wide_s.shape == (3, 16)
         assert wide_n.shape == (3,)
+
+
+def test_sampler_add_request_validates_control_limits_before_mutating_slot():
+    """Over-limit logit_bias, stop_token_ids, or bad_words must raise before mutating
+    any request slot state or advancing the unseeded seed RNG."""
+    from types import SimpleNamespace
+    from spark_ds41.sampling.logit_bias import (
+        MAX_NUM_LOGIT_BIAS_TOKENS,
+        MAX_NUM_STOP_TOKEN_IDS,
+    )
+
+    sampler = _make_sampler()
+    baseline = SamplingParams(
+        temperature=0.7,
+        allowed_token_ids=[1, 2],
+        logit_bias={3: 1.5},
+        seed=42,
+    )
+    sampler.add_request(0, 10, baseline)
+    sampler.apply_staged_writes()
+
+    # Over-limit logit_bias alongside valid allowed_token_ids must leave slot 0 intact.
+    bad_bias = SimpleNamespace(
+        temperature=0.2,
+        top_p=1.0,
+        top_k=-1,
+        min_p=0.0,
+        seed=None,
+        logprobs=None,
+        presence_penalty=0.0,
+        frequency_penalty=0.0,
+        repetition_penalty=1.0,
+        allowed_token_ids=[5, 6, 7],
+        logit_bias={i: 0.5 for i in range(MAX_NUM_LOGIT_BIAS_TOKENS + 1)},
+        min_tokens=0,
+        all_stop_token_ids=set(),
+        structured_outputs=None,
+        bad_words_token_ids=None,
+        thinking_token_budget=None,
+    )
+    with pytest.raises(ValueError, match="Too many logit bias tokens"):
+        sampler.add_request(0, 10, bad_bias)
+    assert sampler.sampling_states.temperature.np[0] == pytest.approx(0.7)
+    assert int(sampler.sampling_states.seeds.np[0]) == 42
+    assert int(sampler.logit_bias_state.num_allowed_token_ids.np[0]) == 2
+    assert int(sampler.logit_bias_state.num_logit_bias.np[0]) == 1
+
+    # Over-limit stop_token_ids with min_tokens > 0 must also leave slot 0 intact.
+    bad_stops = SimpleNamespace(
+        **{
+            **bad_bias.__dict__,
+            "logit_bias": {4: 0.5},
+            "min_tokens": 3,
+            "all_stop_token_ids": set(range(MAX_NUM_STOP_TOKEN_IDS + 1)),
+        }
+    )
+    with pytest.raises(ValueError, match="Too many stop tokens"):
+        sampler.add_request(0, 10, bad_stops)
+    assert sampler.sampling_states.temperature.np[0] == pytest.approx(0.7)
+    assert int(sampler.logit_bias_state.num_allowed_token_ids.np[0]) == 2
+    assert int(sampler.logit_bias_state.num_logit_bias.np[0]) == 1
+
+    # A subsequent ordinary request into slot 0 still succeeds cleanly.
+    ordinary = SamplingParams(temperature=0.5, seed=99)
+    sampler.add_request(0, 10, ordinary)
+    assert sampler.sampling_states.temperature.np[0] == pytest.approx(0.5)
+    assert int(sampler.sampling_states.seeds.np[0]) == 99
+    assert int(sampler.logit_bias_state.num_allowed_token_ids.np[0]) == 0
+    assert int(sampler.logit_bias_state.num_logit_bias.np[0]) == 0

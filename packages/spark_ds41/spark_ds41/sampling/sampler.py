@@ -114,6 +114,8 @@ class Sampler:
             prompt_len = int(self.req_states.prompt_len.np[req_idx])
         else:
             prompt_len = int(sampling_params_or_prompt_len)
+        self.logit_bias_state.validate_request(sampling_params)
+        self.bad_words_state.validate_request(sampling_params)
         self.sampling_states.add_request(req_idx, sampling_params)
         self.penalties_state.add_request(req_idx, sampling_params)
         self.logit_bias_state.add_request(req_idx, prompt_len, sampling_params)
