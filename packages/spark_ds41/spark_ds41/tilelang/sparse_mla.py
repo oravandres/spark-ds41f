@@ -179,11 +179,11 @@ def _patch_tilelang_fp_headers() -> None:
                         "    defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)\n"
                         "  uint16_t in_u16 = static_cast<uint16_t>(src);\n"
                         "  unsigned int out;\n"
-                        '  asm volatile("{\n"\n'
-                        '               ".reg .b8 byte0;\n"\n'
-                        '               "mov.b16 {byte0, _}, %1;\n"\n'
-                        '               "cvt.rn.bf16x2.e2m1x2 %0, byte0;\n"\n'
-                        '               "}\n"\n'
+                        '  asm volatile("{\\n"\n'
+                        '               ".reg .b8 byte0;\\n"\n'
+                        '               "mov.b16 {byte0, _}, %1;\\n"\n'
+                        '               "cvt.rn.bf16x2.e2m1x2 %0, byte0;\\n"\n'
+                        '               "}\\n"\n'
                         '               : "=r"(out)\n'
                         '               : "h"(in_u16));\n'
                         "  return *reinterpret_cast<__nv_bfloat162 *>(&out);\n"

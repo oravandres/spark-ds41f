@@ -656,23 +656,23 @@ def test_zero_row_gather_uses_only_prepared_kernels_then_ordinary_gather(monkeyp
     codes, scales, paths = _write_table(_table_dir(), seed=42)
     rows = _rows(paths, 0, TABLE_ROWS, tokens=4, columns=TP3_RANK1)
     try:
-        declared = {
+        declared = [
             (fn, args, tuple(sorted(kw.items())))
             for fn, args, kw in er.row_kernel_calls(
                 4 * HEADS, 0, TABLE_ROWS, TP3_RANK1
             )
-        }
+        ]
         # Warm only the declared kernels, then refuse any undeclared call.
         compiled = {
-            key: key[0](*key[1], **dict(key[2]))
-            for key in declared
+            (id(fn), args, kw_items): fn(*args, **dict(kw_items))
+            for fn, args, kw_items in declared
         }
         launched = []
 
         def guarded(orig):
             def factory(*args, **kw):
-                key = (orig, args, tuple(sorted(kw.items())))
-                assert key in compiled, f"undeclared kernel call: {orig.__name__}{args}"
+                key = (id(orig), args, tuple(sorted(kw.items())))
+                assert key in compiled, f"undeclared kernel call: {getattr(orig, '__name__', orig)}{args}"
                 launched.append(orig)
                 return compiled[key]
 
