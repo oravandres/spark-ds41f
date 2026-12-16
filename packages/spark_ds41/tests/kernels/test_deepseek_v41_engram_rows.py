@@ -631,14 +631,78 @@ def test_tilelang_engram_geometry_matches_prime_and_pcg64_contract():
         tp_rank=1,
     )
     assert caps.device.type == "cuda" and caps.tp_rank == 1
-def test_row_kernel_calls_declares_single_step_kernel():
+def test_row_kernel_calls_declares_step_and_zero_row_kernels():
     from spark_ds41.tilelang.engram_rows import (
+        engram_rows_release_kernel,
         engram_rows_step_kernel,
+        engram_rows_wait_kernel,
         row_kernel_calls,
     )
 
     calls = row_kernel_calls(4 * HEADS, 0, TABLE_ROWS, TP3_RANK1)
-    assert calls == [(engram_rows_step_kernel, (4 * HEADS, 0, TABLE_ROWS, TP3_RANK1), {})]
+    assert calls == [
+        (engram_rows_step_kernel, (4 * HEADS, 0, TABLE_ROWS, TP3_RANK1), {}),
+        (engram_rows_wait_kernel, (), {}),
+        (engram_rows_release_kernel, (), {}),
+    ]
+
+
+def test_zero_row_gather_uses_only_prepared_kernels_then_ordinary_gather(monkeypatch):
+    """Empty Engram work followed by ordinary work uses only kernels declared
+    by ``row_kernel_calls`` (no uncached compile under a frozen cache) and
+    leaves no stuck waits or stale outputs."""
+    from spark_ds41.tilelang import engram_rows as er
+
+    codes, scales, paths = _write_table(_table_dir(), seed=42)
+    rows = _rows(paths, 0, TABLE_ROWS, tokens=4, columns=TP3_RANK1)
+    try:
+        declared = {
+            (fn, args, tuple(sorted(kw.items())))
+            for fn, args, kw in er.row_kernel_calls(
+                4 * HEADS, 0, TABLE_ROWS, TP3_RANK1
+            )
+        }
+        # Warm only the declared kernels, then refuse any undeclared call.
+        compiled = {
+            key: key[0](*key[1], **dict(key[2]))
+            for key in declared
+        }
+        launched = []
+
+        def guarded(orig):
+            def factory(*args, **kw):
+                key = (orig, args, tuple(sorted(kw.items())))
+                assert key in compiled, f"undeclared kernel call: {orig.__name__}{args}"
+                launched.append(orig)
+                return compiled[key]
+
+            return factory
+
+        monkeypatch.setattr(er, "engram_rows_step_kernel", guarded(er.engram_rows_step_kernel))
+        monkeypatch.setattr(er, "engram_rows_wait_kernel", guarded(er.engram_rows_wait_kernel))
+        monkeypatch.setattr(er, "engram_rows_release_kernel", guarded(er.engram_rows_release_kernel))
+
+        stream = torch.cuda.current_stream()
+        width = bin(TP3_RANK1).count("1") * 256
+        empty_ids = torch.empty((0, HEADS), dtype=torch.int64, device="cuda")
+        empty_out = torch.empty((0, width), dtype=torch.bfloat16, device="cuda")
+        zero_tokens = torch.tensor([0], dtype=torch.int32, device="cuda")
+        rows.stage(stream, empty_ids, 0)
+        rows.gather(empty_out, empty_ids, zero_tokens)
+
+        ids = torch.randint(0, TABLE_ROWS, (4, HEADS), device="cuda")
+        out, _ = _step(rows, ids, 3)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            out.cpu(),
+            _reference(codes, scales, ids, 3, 0, TABLE_ROWS, TP3_RANK1),
+            rtol=0,
+            atol=0,
+            equal_nan=True,
+        )
+        assert len(launched) == 3
+    finally:
+        rows.close()
 
 
 def test_gather_kernel_uses_streaming_cache_hints_and_matches_reference():
