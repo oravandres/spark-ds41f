@@ -198,8 +198,11 @@ def capture_problems(cluster: dict) -> tuple[list[str], list[str]]:
     return [], []
 
 
-def shape_entry(recipe: dict, name: str) -> dict:
+def shape_entry(recipe: dict, name: str, *, _seen: tuple[str, ...] = ()) -> dict:
     """The shape's own entry merged over the one it extends."""
+    if name in _seen:
+        chain = " -> ".join((*_seen[_seen.index(name):], name))
+        raise SystemExit(f"shape extends cycle: {chain}")
     shapes = recipe["shapes"]
     if name not in shapes:
         raise SystemExit(f"unknown shape {name!r}; the recipe defines {', '.join(sorted(shapes))}")
@@ -209,7 +212,7 @@ def shape_entry(recipe: dict, name: str) -> dict:
         raise SystemExit(f"shape {name}: {', '.join(sorted(unknown))} belong to every shape, not one")
     if "extends" not in entry:
         return copy.deepcopy(entry)
-    base = shape_entry(recipe, entry["extends"])
+    base = shape_entry(recipe, entry["extends"], _seen=(*_seen, name))
     merged = copy.deepcopy(base)
     for key, value in entry.items():
         if key == "extends":
@@ -434,6 +437,12 @@ EXPERT_OFFLOAD_KEYS = frozenset({
 })
 PIPELINE_PARALLEL_KEYS = frozenset({"sparknet_p2p"})
 SINK_KEYS = frozenset({"enabled", "rejection", "column", "threshold", "max_retries"})
+MANAGED_ADDITIONAL_KEYS = frozenset({
+    *TYPED_FEATURE_KEYS,
+    "display_carveout_weights",
+    "roce_aux_efficiency_cores",
+    "dead_rows_tau",
+})
 
 
 def _is_int(value: object) -> bool:
@@ -724,6 +733,22 @@ def _with_additional_config(
             forbidden_env.add("VLLM_ROCE_AUX_EFFICIENCY_CORES")
 
     args = list(cluster.get("serve_args", []))
+    unmanaged_additional: dict[str, object] = {}
+    if "--additional-config" in args:
+        at = args.index("--additional-config")
+        if at + 1 >= len(args) or args[at + 1].startswith("--"):
+            raise SystemExit("--additional-config in serve_args lacks a JSON value")
+        try:
+            existing_additional = json.loads(args[at + 1])
+        except ValueError as error:
+            raise SystemExit(f"--additional-config in serve_args must be valid JSON: {error}") from error
+        if not isinstance(existing_additional, dict):
+            raise SystemExit("--additional-config in serve_args must be a JSON object")
+        unmanaged_additional = {
+            key: value
+            for key, value in existing_additional.items()
+            if key not in MANAGED_ADDITIONAL_KEYS
+        }
     tau = _existing_dead_rows_tau(args) if dead_rows_tau is _KEEP_TAU else dead_rows_tau
     if "--speculative-config" not in args and dead_rows_tau is _KEEP_TAU:
         tau = None
@@ -732,6 +757,8 @@ def _with_additional_config(
         forbidden_env.add("SPARK_DS41F_DSPARK_DEAD_ROWS_TAU")
     elif dead_rows_tau is not _KEEP_TAU:
         forbidden_env.add("SPARK_DS41F_DSPARK_DEAD_ROWS_TAU")
+    if unmanaged_additional:
+        additional = {**unmanaged_additional, **additional}
 
     env = cluster.get("environment")
     if isinstance(env, dict) and (forbidden_env or forbid_expert_prefix):

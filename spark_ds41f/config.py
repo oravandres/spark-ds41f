@@ -191,16 +191,35 @@ def configuration(
     return cluster, nodes, json.loads(upstreams_path.read_text(encoding="utf-8"))
 
 
-def read_cluster(relative: str, shape: str | None = None) -> dict:
+def read_cluster(
+    relative: str,
+    shape: str | None = None,
+    *,
+    _seen: tuple[str, ...] = (),
+) -> dict:
     """A cluster configuration file as concrete settings: a recipe resolves to
     ``shape``, else to the site's; an arm overlay resolves its base first."""
+    canonical = os.path.normpath(relative)
+    if canonical in _seen:
+        chain = " -> ".join((*_seen[_seen.index(canonical):], canonical))
+        raise SystemExit(f"cluster overlay extends cycle: {chain}")
     cluster = read_json(relative)
     if cluster_recipe.is_overlay(cluster):
         base = cluster["extends"]
-        if cluster_recipe.is_recipe(read_json(base["config"])) and not base.get("shape"):
-            raise SystemExit(f"{relative} extends the recipe {base['config']}: name its shape, an arm must not "
+        if not isinstance(base, dict) or not isinstance(base.get("config"), str) or not base["config"]:
+            raise SystemExit(f"{relative}: extends must name a base config")
+        base_config = base["config"]
+        seen = (*_seen, canonical)
+        base_canonical = os.path.normpath(base_config)
+        if base_canonical in seen:
+            chain = " -> ".join((*seen[seen.index(base_canonical):], base_canonical))
+            raise SystemExit(f"cluster overlay extends cycle: {chain}")
+        if cluster_recipe.is_recipe(read_json(base_config)) and not base.get("shape"):
+            raise SystemExit(f"{relative} extends the recipe {base_config}: name its shape, an arm must not "
                              "follow the site's cabling")
-        return cluster_recipe.overlay(cluster, read_cluster(base["config"], base.get("shape")))
+        return cluster_recipe.overlay(
+            cluster, read_cluster(base_config, base.get("shape"), _seen=seen)
+        )
     if not cluster_recipe.is_recipe(cluster):
         return cluster
     name = cluster_recipe.chosen_shape(cluster, ROOT, shape)

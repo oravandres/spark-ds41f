@@ -165,6 +165,28 @@ class KernelBackendTest(unittest.TestCase):
         with patch:
             self.assertTrue(any("capability tilelang-kernels" in e for e in self.errors(cluster, lock)))
 
+    def test_multi_root_tilelang_cache_validates_every_root(self):
+        good = copy.deepcopy(self.candidate)
+        good["environment"][kernel_backend.CACHE_ENVIRONMENT] = "/cache/tilelang/rw:/cache/tilelang/ro"
+        self.assertEqual(kernel_backend.problems(good), [])
+
+        for bad_value in (
+            "/cache/tilelang/rw:/tmp/outside",
+            "/cache/tilelang/rw:relative/dir",
+            "/cache/tilelang/rw:",
+            ":/cache/tilelang/ro",
+            "/cache/tilelang/rw:/cache",
+            "/cache/tilelang/rw:/cache/../etc",
+        ):
+            with self.subTest(cache=bad_value):
+                bad = copy.deepcopy(self.candidate)
+                bad["environment"][kernel_backend.CACHE_ENVIRONMENT] = bad_value
+                errors = kernel_backend.problems(bad)
+                self.assertTrue(
+                    any(kernel_backend.CACHE_ENVIRONMENT in e for e in errors),
+                    f"expected cache error for {bad_value!r}, got {errors}",
+                )
+
     def test_missing_or_mismatched_labels_fail(self):
         for name in ("vllm", *kernel_backend.SOURCES):
             for value in (None, "0" * 40):

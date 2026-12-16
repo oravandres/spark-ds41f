@@ -1215,6 +1215,68 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
         ):
             recipe.resolve(bad_recipe, "tp4-ring")
 
+    def test_shape_and_overlay_extends_cycles_fail_cleanly(self):
+        c82 = json.loads(json.dumps(load(self.CANDIDATE_82)))
+        c82["shapes"]["loop_a"] = {"extends": "loop_b"}
+        c82["shapes"]["loop_b"] = {"extends": "loop_a"}
+        with self.assertRaisesRegex(SystemExit, r"shape extends cycle: loop_a -> loop_b -> loop_a"):
+            recipe.shape_entry(c82, "loop_a")
+
+        c82["shapes"]["self_loop"] = {"extends": "self_loop"}
+        with self.assertRaisesRegex(SystemExit, r"shape extends cycle: self_loop -> self_loop"):
+            recipe.shape_entry(c82, "self_loop")
+
+        import spark_ds41f as spark
+        from unittest import mock
+
+        overlays = {
+            "arm_a.json": {"extends": {"config": "arm_b.json"}},
+            "arm_b.json": {"extends": {"config": "arm_a.json"}},
+            "self.json": {"extends": {"config": "self.json"}},
+        }
+        with mock.patch.object(spark, "read_json", side_effect=lambda rel: overlays[rel]):
+            with self.assertRaisesRegex(SystemExit, r"cluster overlay extends cycle: arm_a\.json -> arm_b\.json -> arm_a\.json"):
+                spark.read_cluster("arm_a.json")
+            with self.assertRaisesRegex(SystemExit, r"cluster overlay extends cycle: self\.json -> self\.json"):
+                spark.read_cluster("self.json")
+
+    def test_additional_config_preserves_unmanaged_keys_across_updates_and_unsets(self):
+        c82 = load(self.CANDIDATE_82)
+        tp2 = recipe.resolve(c82, "tp2-direct")
+        args = list(tp2["serve_args"])
+        at = args.index("--additional-config") + 1
+        seeded = json.loads(args[at])
+        seeded["custom_unmanaged"] = {"enabled": True, "limit": 7}
+        args[at] = json.dumps(seeded, separators=(",", ":"), sort_keys=True)
+        tp2["serve_args"] = args
+
+        updated = recipe.overlay(
+            {"extends": {}, "set": {"ced": {"replay_window": 256, "prefix_extend": True}}},
+            tp2,
+        )
+        add_updated = self._additional(updated)
+        self.assertEqual(add_updated["custom_unmanaged"], {"enabled": True, "limit": 7})
+        self.assertEqual(add_updated["ced"], {"replay_window": 256, "prefix_extend": True})
+
+        stripped_managed = recipe.overlay(
+            {
+                "extends": {},
+                "set": {"speculative": {"dead_rows_tau": None}},
+                "unset": [
+                    "ced",
+                    "scheduler",
+                    "l2_prefetch",
+                    "expert_offload",
+                    "host.display_carveout_weights",
+                ],
+            },
+            tp2,
+        )
+        self.assertEqual(
+            self._additional(stripped_managed),
+            {"custom_unmanaged": {"enabled": True, "limit": 7}},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
