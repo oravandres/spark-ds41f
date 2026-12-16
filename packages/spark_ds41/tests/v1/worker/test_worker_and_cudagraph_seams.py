@@ -2368,3 +2368,75 @@ def test_aux_stream_uses_high_priority(monkeypatch):
     stream = torch_utils.aux_stream()
     assert isinstance(stream, FakeStream)
     assert created == [{"priority": -1}]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("failure_mode", ["no_raw", "exception", "nonzero_rc"])
+def test_priority_cudagraph_destroys_stale_exec_on_fallback_instantiate(
+    monkeypatch, failure_mode
+):
+    """If a second PriorityCUDAGraph.instantiate() falls back to super().instantiate(),
+    any previously retained priority exec handle must be destroyed so replay() runs the
+    newly instantiated base graph rather than launching the stale exec."""
+    import ctypes
+
+    import spark_ds41.runner.cudagraph as cg
+
+    events: list[tuple] = []
+    state = {"raw": 0x1000, "rc": 0, "raise_exc": False, "next_exec": 0xCAFE}
+
+    class FakeCudart:
+        def cudaGraphInstantiateWithFlags(self, out_ptr, raw_ptr, flags):
+            if state["raise_exc"]:
+                raise OSError("cudart failure")
+            if state["rc"] != 0:
+                return state["rc"]
+            ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_void_p))[0] = state["next_exec"]
+            return 0
+
+        def cudaGraphLaunch(self, exec_ptr, stream_ptr):
+            events.append(("priority_launch", exec_ptr.value))
+            return 0
+
+        def cudaGraphExecDestroy(self, exec_ptr):
+            events.append(("priority_destroy", exec_ptr.value))
+            return 0
+
+    fake_lib = FakeCudart()
+    monkeypatch.setattr(cg, "_get_cudart", lambda: fake_lib)
+    monkeypatch.setattr(
+        cg.torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=0x55)
+    )
+    monkeypatch.setattr(
+        torch.cuda.CUDAGraph,
+        "instantiate",
+        lambda self: events.append(("super_instantiate",)),
+    )
+    monkeypatch.setattr(
+        torch.cuda.CUDAGraph,
+        "replay",
+        lambda self: events.append(("super_replay",)),
+    )
+
+    graph = cg.PriorityCUDAGraph()
+    monkeypatch.setattr(graph, "raw_cuda_graph", lambda: state["raw"])
+    graph.instantiate()
+    graph.replay()
+    assert events == [("priority_launch", 0xCAFE)]
+
+    events.clear()
+    if failure_mode == "no_raw":
+        state["raw"] = 0
+    elif failure_mode == "exception":
+        state["raise_exc"] = True
+    else:
+        state["rc"] = 700
+
+    graph.instantiate()
+    graph.replay()
+    assert ("priority_destroy", 0xCAFE) in events
+    assert ("super_instantiate",) in events
+    assert ("super_replay",) in events
+    assert not any(ev[0] == "priority_launch" for ev in events), (
+        f"replayed stale priority exec after {failure_mode}: {events}"
+    )

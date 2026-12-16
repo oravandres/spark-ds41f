@@ -73,6 +73,7 @@ class PriorityCUDAGraph(torch.cuda.CUDAGraph):
         raw_fn = getattr(self, "raw_cuda_graph", None)
         raw = raw_fn() if raw_fn is not None else 0
         if not raw:
+            self._destroy_priority_exec()
             super().instantiate()
             return
         try:
@@ -84,9 +85,11 @@ class PriorityCUDAGraph(torch.cuda.CUDAGraph):
                 ctypes.c_uint64(_CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY),
             )
         except Exception:
+            self._destroy_priority_exec()
             super().instantiate()
             return
         if rc != 0 or not exec_ptr.value:
+            self._destroy_priority_exec()
             super().instantiate()
             return
         self._destroy_priority_exec()
@@ -108,9 +111,10 @@ class PriorityCUDAGraph(torch.cuda.CUDAGraph):
     def _destroy_priority_exec(self) -> None:
         exec_ptr = getattr(self, "_priority_exec", None)
         lib = getattr(self, "_priority_lib", None)
+        self._priority_exec = ctypes.c_void_p()
+        self._priority_lib = None
         if exec_ptr and exec_ptr.value and lib is not None:
             lib.cudaGraphExecDestroy(exec_ptr)
-            self._priority_exec = ctypes.c_void_p()
 
     def reset(self) -> None:
         self._destroy_priority_exec()
