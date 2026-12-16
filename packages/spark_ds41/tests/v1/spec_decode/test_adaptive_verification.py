@@ -1924,3 +1924,67 @@ def test_dead_rows_estimator_recovers_after_zero_acceptance_burst():
         f"Estimator failed to recover: slope={est.slope.item():.3f}, "
         f"intercepts={est.intercepts.tolist()}"
     )
+
+
+def test_pp_cold_to_warm_calibration_and_pending_resets_drain():
+    """PP stages must propagate cold->warm calibration transitions instead of
+    latching False on step 0, and must drain ``_pending_resets`` cleanly across
+    both sync and delayed-DMA async confidence copies."""
+    mgr = make_manager(np.ones((3, 5), dtype=np.float32), row_cost=0.035)
+    mgr.pp_size = 2
+    mgr._confidence_buffer = torch.full((1, 3, 5), 0.1, dtype=torch.float32)
+    mgr._confidence_probs = mgr._confidence_buffer[0]
+    mgr._planned_probs = mgr._confidence_buffer[-1]
+    mgr._pending_resets = []
+    mgr._new_rows = []
+    mgr._pp_calibrated_override = None
+    mgr._pp_copy_in_flight = [False, False]
+    mgr._pp_async_copy_pending = False
+
+    idx0 = torch.tensor([0], dtype=torch.int64)
+    idx0_np = np.array([0], dtype=np.int64)
+    conf_a = torch.full((1, 1, 5), 0.9, dtype=torch.float32)
+    conf_b = torch.full((1, 1, 5), 0.75, dtype=torch.float32)
+
+    # Cold start step 0 (0) followed by warm step 1 (1) must transition False -> True.
+    mgr.apply_pp_confidences(idx0, idx0_np, conf_a, torch.tensor([0], dtype=torch.int32))
+    assert mgr._is_calibrated() is False
+    mgr.add_request(1)
+    mgr.add_request(2)
+    assert mgr._pending_resets == [1, 2]
+
+    mgr.apply_pp_confidences(idx0, idx0_np, conf_b, torch.tensor([1], dtype=torch.int32))
+    assert mgr._is_calibrated() is True
+    assert mgr._pending_resets == []
+    np.testing.assert_allclose(mgr._stale_confidences[mgr._stale_idx].np[0], 0.75)
+    expected_init = mgr._initial_stale_values()
+    np.testing.assert_allclose(mgr._stale_confidences[mgr._stale_idx].np[1], expected_init)
+    np.testing.assert_allclose(mgr._stale_confidences[mgr._stale_idx].np[2], expected_init)
+
+    # Delayed async DMA sync must preserve a newly reset slot over stale GPU data.
+    stale_slots = [
+        SimpleNamespace(np=np.ones((3, 5), dtype=np.float32)),
+        SimpleNamespace(np=np.full((3, 5), 0.05, dtype=np.float32)),
+    ]
+    mgr._stale_confidences = stale_slots
+    mgr._stale_idx = 1
+    mgr._pp_copy_in_flight = [False, True]
+    mgr._pp_async_copy_pending = True
+
+    class _SyncEvent:
+        def __init__(self):
+            self.syncs = 0
+
+        def synchronize(self):
+            self.syncs += 1
+            stale_slots[1].np[2] = 0.05
+
+    ev0, ev1 = _SyncEvent(), _SyncEvent()
+    mgr._copy_events = [ev0, ev1]
+    mgr.add_request(2)
+    mgr._sync_pp_stale_confidences()
+    assert ev1.syncs == 1
+    assert mgr._pp_async_copy_pending is False
+    assert mgr._pp_copy_in_flight[1] is False
+    assert mgr._pending_resets == []
+    np.testing.assert_allclose(stale_slots[1].np[2], expected_init)

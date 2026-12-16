@@ -363,6 +363,8 @@ class AdaptiveVerificationManager:
         self._new_rows: list[int] = []
         self._stale_idx = 0
         self._pp_calibrated_override: bool | None = None
+        self._pp_copy_in_flight: list[bool] = [False, False]
+        self._pp_async_copy_pending: bool = False
         init_stale = self._initial_stale_values()
         for slot in self._stale_confidences:
             slot.np[:] = init_stale
@@ -579,11 +581,30 @@ class AdaptiveVerificationManager:
             self._confidence_probs.index_copy_(0, idx_long, conf_slice[0])
             if self._confidence_buffer.shape[0] > 1:
                 self._planned_probs.index_copy_(0, idx_long, conf_slice[-1])
-        if getattr(self, "_pp_calibrated_override", None) is None:
+        prev_override = getattr(self, "_pp_calibrated_override", None)
+        if not is_calibrated_tensor.is_cuda:
+            self._pp_calibrated_override = bool(int(is_calibrated_tensor.item()))
+        elif not prev_override:
+            # Cold-to-warm calibration is monotonic (False -> True); keep reading
+            # until calibrated so non-last PP stages transition in lockstep, then
+            # avoid per-step CUDA syncs once True.
             with gpu_sync_allowed():
                 self._pp_calibrated_override = bool(int(is_calibrated_tensor.item()))
+        pending_resets = getattr(self, "_pending_resets", None)
+        updated_slots = (
+            {int(s) for s in idx_mapping_np} if pending_resets else set()
+        )
         if idx_mapping.is_cuda and getattr(self, "_copy_stream", None) is not None:
+            if pending_resets and updated_slots:
+                pending_resets[:] = [
+                    s for s in pending_resets if int(s) not in updated_slots
+                ]
             write_idx = 1 - self._stale_idx
+            in_flight = getattr(self, "_pp_copy_in_flight", None)
+            if in_flight is not None and in_flight[write_idx]:
+                with gpu_sync_allowed():
+                    self._copy_events[write_idx].synchronize()
+                in_flight[write_idx] = False
             current_stream = torch.cuda.current_stream(self.req_states.device)
             self._copy_stream.wait_stream(current_stream)
             with torch.cuda.stream(self._copy_stream):
@@ -591,12 +612,46 @@ class AdaptiveVerificationManager:
                     self._planned_probs, non_blocking=True
                 )
                 self._copy_events[write_idx].record(self._copy_stream)
+            if in_flight is not None:
+                in_flight[write_idx] = True
             self._stale_idx = write_idx
             self._pp_async_copy_pending = True
         else:
+            if pending_resets:
+                remaining = [
+                    int(s) for s in pending_resets if int(s) not in updated_slots
+                ]
+                if remaining:
+                    self._stale_confidences[self._stale_idx].np[remaining] = (
+                        self._initial_stale_values()
+                    )
+                pending_resets.clear()
             with gpu_sync_allowed():
                 planned_np = conf_slice[-1].detach().cpu().numpy()
             self._stale_confidences[self._stale_idx].np[idx_mapping_np] = planned_np
+
+    def _sync_pp_stale_confidences(self) -> None:
+        """Finish any pending PP async confidence D2H copy and drain resets."""
+        if getattr(self, "_pp_async_copy_pending", False):
+            with gpu_sync_allowed():
+                self._copy_events[self._stale_idx].synchronize()
+            self._pp_async_copy_pending = False
+            in_flight = getattr(self, "_pp_copy_in_flight", None)
+            if in_flight is not None:
+                in_flight[self._stale_idx] = False
+            pending_resets = getattr(self, "_pending_resets", None)
+            if pending_resets:
+                self._stale_confidences[self._stale_idx].np[pending_resets] = (
+                    self._initial_stale_values()
+                )
+                pending_resets.clear()
+        elif getattr(self, "pp_size", 1) > 1:
+            pending_resets = getattr(self, "_pending_resets", None)
+            if pending_resets:
+                self._stale_confidences[self._stale_idx].np[pending_resets] = (
+                    self._initial_stale_values()
+                )
+                pending_resets.clear()
 
     def _is_calibrated(self) -> bool:
         override = getattr(self, "_pp_calibrated_override", None)
@@ -858,10 +913,7 @@ class AdaptiveVerificationManager:
         tau = self.effective_dead_rows_tau(num_reqs=eff_reqs)
         idle = getattr(self, "_steps_without_drafts", 0)
         dspark_verifying = verifying_mask & (eligible_drafts <= num_draft_steps)
-        if getattr(self, "_pp_async_copy_pending", False):
-            with gpu_sync_allowed():
-                self._copy_events[self._stale_idx].synchronize()
-            self._pp_async_copy_pending = False
+        self._sync_pp_stale_confidences()
         stale_confidences = self._stale_confidences[self._stale_idx].np[
             slots, :step_steps
         ]
