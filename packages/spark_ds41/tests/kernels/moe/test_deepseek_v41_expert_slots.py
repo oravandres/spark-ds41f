@@ -2108,3 +2108,89 @@ def test_pool_prefill_current_chunk_recency_prevents_cross_layer_ping_pong(
         assert misses_after_chunk2 == misses_after_chunk1
     finally:
         pool.close()
+
+
+def test_pooled_slot_refusal_and_io_failure_preserve_owners_and_avoid_false_ready(
+    tmp_path: Path,
+):
+    """When background enqueue is refused (full queue) or demand I/O fails
+    (short read / error), prior owners are preserved on refusal, failed slots
+    are never published as resident cache hits, and no free slots leak."""
+    num_experts, hidden, inter, total_slots = 16, 256, 128, 4
+    w_raw = _make_random_weights(num_experts, hidden, inter, seed=9700)
+    plan = TileLangMoEPlan(
+        hidden=hidden,
+        intermediate=inter,
+        num_experts=num_experts,
+        topk=2,
+        num_slots=total_slots,
+        narrow_codes=False,
+    )
+    meta = ExpertPackMeta.from_plan(plan)
+    pack_path = pack_layer_experts(
+        tmp_path / "layer_io_err.bin",
+        meta,
+        *plan.prepare_weights(*w_raw),
+    )
+
+    pool = GlobalExpertSlotPool(meta, total_slots=total_slots)
+    try:
+        view = pool.register_layer(meta=meta, pack_path=pack_path, nowait_decode=False)
+        # Warm slots 0..2 with experts 0..2; leave slot 3 free.
+        view.preload_experts_from_disk([0, 1, 2])
+        assert int(view.expert_to_slot_np[0]) >= 0
+        assert int(view.expert_to_slot_np[1]) >= 0
+        assert int(view.expert_to_slot_np[2]) >= 0
+        assert len(pool._free_slots) == 1
+        orig_owners = [
+            (int(pool.slot_owner_layer[s]), int(pool.slot_owner_expert[s]))
+            for s in range(total_slots)
+        ]
+
+        # 1. Refused background enqueue (simulating full bg_queue) preserves prior owners
+        #    and free slots, and poll_completed_bg() must not publish the rejected experts.
+        real_mod = pool._mod
+
+        class _RefusingBgMod:
+            def __getattr__(self, name):
+                return getattr(real_mod, name)
+
+            def enqueue_pool_bg_reads(self, *args, **kwargs):
+                raise RuntimeError("expert background queue full (MAX_BG_QUEUE=64)")
+
+        pool._mod = _RefusingBgMod()
+        with pytest.raises(RuntimeError, match="background queue full"):
+            view.prefetch_async([10, 11], max_prefetch=2)
+        pool._mod = real_mod
+
+        assert pool.bg_inflight_map == {}
+        assert pool.bg_slot_to_key == {}
+        assert pool.poll_completed_bg() == 0
+        assert int(view.expert_to_slot_np[10]) == -1
+        assert int(view.expert_to_slot_np[11]) == -1
+        assert [
+            (int(pool.slot_owner_layer[s]), int(pool.slot_owner_expert[s]))
+            for s in range(total_slots)
+        ] == orig_owners
+        assert len(pool._free_slots) == 1
+
+        # 2. Failed demand wait (short read / I/O error) must not leave expert 12
+        #    published as a resident cache hit.
+        class _FailingWaitMod:
+            def __getattr__(self, name):
+                return getattr(real_mod, name)
+
+            def wait_role(self, reader, role):
+                real_mod.wait_role(reader, role)
+                if role == real_mod.ROLE_W13:
+                    raise RuntimeError("short io_uring read")
+
+        pool._mod = _FailingWaitMod()
+        with pytest.raises(RuntimeError, match="short io_uring read"):
+            view._ensure_demand_active([12], is_prefill=False, tick=5)
+        pool._mod = real_mod
+
+        assert int(view.expert_to_slot_np[12]) == -1
+        assert not pool._w2_pending
+    finally:
+        pool.close()

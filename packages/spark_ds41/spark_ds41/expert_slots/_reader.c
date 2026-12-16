@@ -164,6 +164,7 @@ typedef struct {
     uint16_t *slot_bg_w2_inf;
     uint8_t *slot_promoted;
     uint8_t *slot_aborted;
+    uint8_t *slot_failed;
     int16_t *slot_bg_qidx;
     int32_t *aborted_done;
     unsigned aborted_done_cnt;
@@ -337,15 +338,27 @@ static int consume_cqe(
         }
     }
 
-    if (res < 0) {
-        snprintf(
-            err_buf,
-            err_cap,
-            "io_uring read failed (kind=%u, slot=%u): %s",
-            kind,
-            d,
-            strerror(-res)
-        );
+    if (res < 0 || (size_t)res != expected) {
+        if (res < 0) {
+            snprintf(
+                err_buf,
+                err_cap,
+                "io_uring read failed (kind=%u, slot=%u): %s",
+                kind,
+                d,
+                strerror(-res)
+            );
+        } else {
+            snprintf(
+                err_buf,
+                err_cap,
+                "short io_uring read (kind=%u, slot=%u): got %d bytes, expected %zu",
+                kind,
+                d,
+                res,
+                expected
+            );
+        }
         if (r->is_pool) {
             if ((kind == KIND_W13_META || kind == KIND_BG_W13_META) &&
                 r->w13_meta_free != NULL && r->w13_meta_free_top < r->meta_staging_slots) {
@@ -354,6 +367,9 @@ static int consume_cqe(
                        r->w2_meta_free != NULL && r->w2_meta_free_top < r->meta_staging_slots) {
                 r->w2_meta_free[r->w2_meta_free_top++] = mslot;
             }
+        }
+        if (r->slot_failed != NULL && d < r->dynamic_slots) {
+            r->slot_failed[d] = 1u;
         }
         if (kind == KIND_W13_TILES || kind == KIND_W13_META) {
             if (r->pending_w13 > 0) r->pending_w13--;
@@ -376,6 +392,13 @@ static int consume_cqe(
                     if (r->slot_bg_w2_inf != NULL && r->slot_bg_w2_inf[d] > 0) {
                         r->slot_bg_w2_inf[d]--;
                     }
+                }
+                bool no_inf =
+                    (r->slot_bg_w13_inf == NULL || r->slot_bg_w13_inf[d] == 0u) &&
+                    (r->slot_bg_w2_inf == NULL || r->slot_bg_w2_inf[d] == 0u);
+                bool not_queued = (r->slot_bg_qidx == NULL || r->slot_bg_qidx[d] < 0);
+                if (no_inf && not_queued && r->slot_aborted != NULL && r->slot_aborted[d] != 0u) {
+                    r->slot_aborted[d] = 0u;
                 }
             }
         }
@@ -450,14 +473,15 @@ static int consume_cqe(
                 (r->slot_bg_w13_inf == NULL || r->slot_bg_w13_inf[d] == 0u) &&
                 (r->slot_bg_w2_inf == NULL || r->slot_bg_w2_inf[d] == 0u);
             bool not_queued = (r->slot_bg_qidx == NULL || r->slot_bg_qidx[d] < 0);
+            bool failed = (r->slot_failed != NULL && r->slot_failed[d] != 0u);
             if (no_inf && not_queued) {
                 if (r->slot_aborted != NULL && r->slot_aborted[d] != 0u) {
                     r->slot_aborted[d] = 0u;
-                    if (r->slot_ready != NULL) {
+                    if (!failed && r->slot_ready != NULL) {
                         __atomic_store_n(&r->slot_ready[d], 1u, __ATOMIC_RELEASE);
                     }
                 } else if (r->slot_promoted == NULL || r->slot_promoted[d] == 0u) {
-                    if (r->slot_ready != NULL) {
+                    if (!failed && r->slot_ready != NULL) {
                         __atomic_store_n(&r->slot_ready[d], 1u, __ATOMIC_RELEASE);
                     }
                 }
@@ -466,18 +490,6 @@ static int consume_cqe(
     }
 
     r->total_bytes_read += (uint64_t)res;
-    if ((size_t)res != expected) {
-        snprintf(
-            err_buf,
-            err_cap,
-            "short io_uring read (kind=%u, slot=%u): got %d bytes, expected %zu",
-            kind,
-            d,
-            res,
-            expected
-        );
-        return -1;
-    }
     return 0;
 }
 
@@ -754,7 +766,8 @@ static void finalize_promoted_slots(expert_slot_reader_t *r) {
             if (r->slot_promoted != NULL) {
                 r->slot_promoted[d] = 0u;
             }
-            if (r->slot_ready != NULL) {
+            if (r->slot_ready != NULL &&
+                (r->slot_failed == NULL || r->slot_failed[d] == 0u)) {
                 __atomic_store_n(&r->slot_ready[d], 1u, __ATOMIC_RELEASE);
             }
         }
@@ -812,6 +825,8 @@ static void reader_close(expert_slot_reader_t *r) {
     r->slot_promoted = NULL;
     free(r->slot_aborted);
     r->slot_aborted = NULL;
+    free(r->slot_failed);
+    r->slot_failed = NULL;
     free(r->slot_bg_qidx);
     r->slot_bg_qidx = NULL;
     free(r->aborted_done);
@@ -1490,6 +1505,7 @@ static PyObject *py_open_pool_reader(PyObject *self, PyObject *args) {
         r->slot_bg_w2_inf = (uint16_t *)calloc(total_slots, sizeof(uint16_t));
         r->slot_promoted = (uint8_t *)calloc(total_slots, sizeof(uint8_t));
         r->slot_aborted = (uint8_t *)calloc(total_slots, sizeof(uint8_t));
+        r->slot_failed = (uint8_t *)calloc(total_slots, sizeof(uint8_t));
         r->slot_bg_qidx = (int16_t *)malloc((size_t)total_slots * sizeof(int16_t));
         r->aborted_done = (int32_t *)malloc((size_t)total_slots * sizeof(int32_t));
         r->evict_lc_scratch = (int64_t *)malloc((size_t)total_slots * sizeof(int64_t));
@@ -1498,6 +1514,7 @@ static PyObject *py_open_pool_reader(PyObject *self, PyObject *args) {
         r->w2_meta_free = (uint32_t *)malloc((size_t)r->meta_staging_slots * sizeof(uint32_t));
         if (r->slot_bg_w13_inf == NULL || r->slot_bg_w2_inf == NULL ||
             r->slot_promoted == NULL || r->slot_aborted == NULL ||
+            r->slot_failed == NULL ||
             r->slot_bg_qidx == NULL || r->aborted_done == NULL ||
             r->evict_lc_scratch == NULL || r->evict_prot_scratch == NULL ||
             r->w13_meta_free == NULL || r->w2_meta_free == NULL) {
@@ -1651,6 +1668,48 @@ static PyObject *py_register_pool_file(PyObject *self, PyObject *args) {
     return PyLong_FromUnsignedLong(fidx);
 }
 
+static bool bg_slot_has_inflight(const expert_slot_reader_t *r, unsigned dyn_slot) {
+    return (r->slot_bg_w13_inf != NULL && r->slot_bg_w13_inf[dyn_slot] > 0u) ||
+           (r->slot_bg_w2_inf != NULL && r->slot_bg_w2_inf[dyn_slot] > 0u);
+}
+
+static bool bg_queue_has_capacity_for(
+    const expert_slot_reader_t *r,
+    const int32_t *slots,
+    unsigned count
+) {
+    unsigned free_entries = 0u;
+    for (unsigned i = 0; i < MAX_BG_QUEUE; i++) {
+        if (!r->bg_queue[i].active) {
+            free_entries++;
+        }
+    }
+    unsigned needed = 0u;
+    for (unsigned i = 0; i < count; i++) {
+        unsigned d = (unsigned)slots[i];
+        if (bg_slot_has_inflight(r, d)) {
+            return false;
+        }
+        bool dup = false;
+        for (unsigned j = 0; j < i; j++) {
+            if ((unsigned)slots[j] == d) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        int qidx = (r->slot_bg_qidx != NULL) ? (int)r->slot_bg_qidx[d] : -1;
+        bool has_active_qidx =
+            (qidx >= 0 && qidx < (int)MAX_BG_QUEUE && r->bg_queue[qidx].active);
+        if (!has_active_qidx) {
+            needed++;
+        }
+    }
+    return needed <= free_entries;
+}
+
 static int enqueue_one_bg_req(
     expert_slot_reader_t *r,
     unsigned tier,
@@ -1660,16 +1719,12 @@ static int enqueue_one_bg_req(
     long long target_step,
     float prob
 ) {
-    if (r->slot_ready != NULL) {
-        __atomic_store_n(&r->slot_ready[dyn_slot], 0u, __ATOMIC_RELEASE);
+    if (bg_slot_has_inflight(r, dyn_slot)) {
+        return -1;
     }
-    if (r->slot_promoted != NULL) r->slot_promoted[dyn_slot] = 0u;
-    if (r->slot_aborted != NULL) r->slot_aborted[dyn_slot] = 0u;
-    if (r->slot_bg_w13_inf != NULL) r->slot_bg_w13_inf[dyn_slot] = 0u;
-    if (r->slot_bg_w2_inf != NULL) r->slot_bg_w2_inf[dyn_slot] = 0u;
-
     int qidx = (r->slot_bg_qidx != NULL) ? (int)r->slot_bg_qidx[dyn_slot] : -1;
-    if (qidx < 0 || qidx >= (int)MAX_BG_QUEUE || !r->bg_queue[qidx].active) {
+    bool reusing = (qidx >= 0 && qidx < (int)MAX_BG_QUEUE && r->bg_queue[qidx].active);
+    if (!reusing) {
         qidx = -1;
         for (unsigned i = 0; i < MAX_BG_QUEUE; i++) {
             if (!r->bg_queue[i].active) {
@@ -1677,12 +1732,22 @@ static int enqueue_one_bg_req(
                 break;
             }
         }
-    } else {
-        if (r->bg_queue_active > 0) r->bg_queue_active--;
     }
     if (qidx < 0) {
         return -1;
     }
+
+    if (reusing && r->bg_queue_active > 0) {
+        r->bg_queue_active--;
+    }
+    if (r->slot_ready != NULL) {
+        __atomic_store_n(&r->slot_ready[dyn_slot], 0u, __ATOMIC_RELEASE);
+    }
+    if (r->slot_promoted != NULL) r->slot_promoted[dyn_slot] = 0u;
+    if (r->slot_aborted != NULL) r->slot_aborted[dyn_slot] = 0u;
+    if (r->slot_failed != NULL) r->slot_failed[dyn_slot] = 0u;
+    if (r->slot_bg_w13_inf != NULL) r->slot_bg_w13_inf[dyn_slot] = 0u;
+    if (r->slot_bg_w2_inf != NULL) r->slot_bg_w2_inf[dyn_slot] = 0u;
 
     bg_req_t *q = &r->bg_queue[qidx];
     q->active = true;
@@ -1743,6 +1808,10 @@ static int submit_pool_w13_range(
             r->submissions++;
             *sqes_added = 0;
             sqe = io_uring_get_sqe(&r->ring);
+            if (sqe == NULL) {
+                snprintf(err_buf, err_cap, "io_uring_get_sqe returned NULL (w13 tiles)");
+                return -1;
+            }
         }
         prep_pool_sqe(
             r,
@@ -1785,6 +1854,11 @@ static int submit_pool_w13_range(
             r->submissions++;
             *sqes_added = 0;
             sqe_meta = io_uring_get_sqe(&r->ring);
+            if (sqe_meta == NULL) {
+                r->w13_meta_free[r->w13_meta_free_top++] = mslot;
+                snprintf(err_buf, err_cap, "io_uring_get_sqe returned NULL (w13 meta)");
+                return -1;
+            }
         }
         prep_pool_sqe(
             r,
@@ -1843,6 +1917,10 @@ static int submit_pool_w2_range(
             r->submissions++;
             *sqes_added = 0;
             sqe = io_uring_get_sqe(&r->ring);
+            if (sqe == NULL) {
+                snprintf(err_buf, err_cap, "io_uring_get_sqe returned NULL (w2 tiles)");
+                return -1;
+            }
         }
         prep_pool_sqe(
             r,
@@ -1885,6 +1963,11 @@ static int submit_pool_w2_range(
             r->submissions++;
             *sqes_added = 0;
             sqe_meta = io_uring_get_sqe(&r->ring);
+            if (sqe_meta == NULL) {
+                r->w2_meta_free[r->w2_meta_free_top++] = mslot;
+                snprintf(err_buf, err_cap, "io_uring_get_sqe returned NULL (w2 meta)");
+                return -1;
+            }
         }
         prep_pool_sqe(
             r,
@@ -2024,7 +2107,16 @@ static PyObject *py_submit_pool_reads(PyObject *self, PyObject *args) {
 
     Py_BEGIN_ALLOW_THREADS
     if (is_background && r->use_piece_queue) {
-        for (unsigned i = 0; i < count; i++) {
+        if (!bg_queue_has_capacity_for(r, slots, count)) {
+            snprintf(
+                err_buf,
+                sizeof(err_buf),
+                "expert background queue full or slot busy (MAX_BG_QUEUE=%u)",
+                MAX_BG_QUEUE
+            );
+            err = -1;
+        }
+        for (unsigned i = 0; i < count && err == 0; i++) {
             if (enqueue_one_bg_req(
                     r,
                     BG_TIER_PRED,
@@ -2046,12 +2138,23 @@ static PyObject *py_submit_pool_reads(PyObject *self, PyObject *args) {
             }
         }
     } else if (!is_background) {
+        for (unsigned i = 0; i < count; i++) {
+            unsigned d = (unsigned)reqs[i].dyn_slot;
+            if (r->slot_failed != NULL && d < r->dynamic_slots) {
+                r->slot_failed[d] = 0u;
+            }
+        }
         /* Demand read + zero-duplicate promotion of any in-flight/queued bg slots. */
         bg_req_t prom_saved[64];
         unsigned prom_saved_cnt = 0;
 
         for (unsigned i = 0; i < prom_count; i++) {
             unsigned d = (unsigned)prom_slots[i];
+            if (r->slot_failed != NULL && r->slot_failed[d] != 0u) {
+                snprintf(err_buf, sizeof(err_buf), "promoted slot %u failed prior I/O", d);
+                err = -1;
+                break;
+            }
             if (r->slot_ready != NULL &&
                 __atomic_load_n(&r->slot_ready[d], __ATOMIC_ACQUIRE) != 0u) {
                 continue;
@@ -2167,8 +2270,9 @@ static PyObject *py_submit_pool_reads(PyObject *self, PyObject *args) {
             if (r->slot_ready != NULL) {
                 __atomic_store_n(&r->slot_ready[d], 0u, __ATOMIC_RELEASE);
             }
-            r->slot_bg_w13_inf[d] = 2u;
-            r->slot_bg_w2_inf[d] = 2u;
+            if (r->slot_failed != NULL) r->slot_failed[d] = 0u;
+            r->slot_bg_w13_inf[d] = 0u;
+            r->slot_bg_w2_inf[d] = 0u;
         }
         for (unsigned i = 0; i < count && err == 0; i++) {
             while (r->pending_w13 + r->pending_w2 + r->pending_bg + 2u > RING_DEPTH ||
@@ -2195,8 +2299,20 @@ static PyObject *py_submit_pool_reads(PyObject *self, PyObject *args) {
 
             struct io_uring_sqe *sqe_tiles = io_uring_get_sqe(&r->ring);
             if (sqe_tiles == NULL) {
-                io_uring_submit(&r->ring);
+                int sret0 = io_uring_submit(&r->ring);
+                if (sret0 < 0) {
+                    r->w13_meta_free[r->w13_meta_free_top++] = mslot;
+                    snprintf(err_buf, sizeof(err_buf), "io_uring_submit failed: %s", strerror(-sret0));
+                    err = -1;
+                    break;
+                }
                 sqe_tiles = io_uring_get_sqe(&r->ring);
+                if (sqe_tiles == NULL) {
+                    r->w13_meta_free[r->w13_meta_free_top++] = mslot;
+                    snprintf(err_buf, sizeof(err_buf), "io_uring_get_sqe returned NULL (bg w13 tiles)");
+                    err = -1;
+                    break;
+                }
             }
             prep_pool_sqe(
                 r, sqe_tiles, f,
@@ -2205,11 +2321,24 @@ static PyObject *py_submit_pool_reads(PyObject *self, PyObject *args) {
                 make_sqe_tag(d, KIND_BG_W13_TILES, 0u, r->w13_tiles_slot_bytes)
             );
             r->pending_bg++;
+            r->slot_bg_w13_inf[d]++;
 
             struct io_uring_sqe *sqe_meta = io_uring_get_sqe(&r->ring);
             if (sqe_meta == NULL) {
-                io_uring_submit(&r->ring);
+                int sret0 = io_uring_submit(&r->ring);
+                if (sret0 < 0) {
+                    r->w13_meta_free[r->w13_meta_free_top++] = mslot;
+                    snprintf(err_buf, sizeof(err_buf), "io_uring_submit failed: %s", strerror(-sret0));
+                    err = -1;
+                    break;
+                }
                 sqe_meta = io_uring_get_sqe(&r->ring);
+                if (sqe_meta == NULL) {
+                    r->w13_meta_free[r->w13_meta_free_top++] = mslot;
+                    snprintf(err_buf, sizeof(err_buf), "io_uring_get_sqe returned NULL (bg w13 meta)");
+                    err = -1;
+                    break;
+                }
             }
             prep_pool_sqe(
                 r, sqe_meta, f,
@@ -2218,6 +2347,7 @@ static PyObject *py_submit_pool_reads(PyObject *self, PyObject *args) {
                 make_sqe_tag(d, KIND_BG_W13_META, mslot, r->w13_meta_aligned_bytes)
             );
             r->pending_bg++;
+            r->slot_bg_w13_inf[d]++;
         }
         for (unsigned i = 0; i < count && err == 0; i++) {
             while (r->pending_w13 + r->pending_w2 + r->pending_bg + 2u > RING_DEPTH ||
@@ -2246,8 +2376,20 @@ static PyObject *py_submit_pool_reads(PyObject *self, PyObject *args) {
 
             struct io_uring_sqe *sqe_tiles = io_uring_get_sqe(&r->ring);
             if (sqe_tiles == NULL) {
-                io_uring_submit(&r->ring);
+                int sret0 = io_uring_submit(&r->ring);
+                if (sret0 < 0) {
+                    r->w2_meta_free[r->w2_meta_free_top++] = mslot;
+                    snprintf(err_buf, sizeof(err_buf), "io_uring_submit failed: %s", strerror(-sret0));
+                    err = -1;
+                    break;
+                }
                 sqe_tiles = io_uring_get_sqe(&r->ring);
+                if (sqe_tiles == NULL) {
+                    r->w2_meta_free[r->w2_meta_free_top++] = mslot;
+                    snprintf(err_buf, sizeof(err_buf), "io_uring_get_sqe returned NULL (bg w2 tiles)");
+                    err = -1;
+                    break;
+                }
             }
             prep_pool_sqe(
                 r, sqe_tiles, f,
@@ -2256,11 +2398,24 @@ static PyObject *py_submit_pool_reads(PyObject *self, PyObject *args) {
                 make_sqe_tag(d, KIND_BG_W2_TILES, 0u, r->w2_tiles_slot_bytes)
             );
             r->pending_bg++;
+            r->slot_bg_w2_inf[d]++;
 
             struct io_uring_sqe *sqe_meta = io_uring_get_sqe(&r->ring);
             if (sqe_meta == NULL) {
-                io_uring_submit(&r->ring);
+                int sret0 = io_uring_submit(&r->ring);
+                if (sret0 < 0) {
+                    r->w2_meta_free[r->w2_meta_free_top++] = mslot;
+                    snprintf(err_buf, sizeof(err_buf), "io_uring_submit failed: %s", strerror(-sret0));
+                    err = -1;
+                    break;
+                }
                 sqe_meta = io_uring_get_sqe(&r->ring);
+                if (sqe_meta == NULL) {
+                    r->w2_meta_free[r->w2_meta_free_top++] = mslot;
+                    snprintf(err_buf, sizeof(err_buf), "io_uring_get_sqe returned NULL (bg w2 meta)");
+                    err = -1;
+                    break;
+                }
             }
             prep_pool_sqe(
                 r, sqe_meta, f,
@@ -2269,6 +2424,7 @@ static PyObject *py_submit_pool_reads(PyObject *self, PyObject *args) {
                 make_sqe_tag(d, KIND_BG_W2_META, mslot, r->w2_meta_aligned_bytes)
             );
             r->pending_bg++;
+            r->slot_bg_w2_inf[d]++;
         }
         if (err == 0 && count > 0) {
             int sret = io_uring_submit(&r->ring);
@@ -2382,7 +2538,16 @@ static PyObject *py_enqueue_pool_bg_reads(PyObject *self, PyObject *args) {
     unsigned eff_tier = (tier == BG_TIER_PRED) ? BG_TIER_PRED : BG_TIER_LOW;
 
     Py_BEGIN_ALLOW_THREADS
-    for (unsigned i = 0; i < count; i++) {
+    if (!bg_queue_has_capacity_for(r, slots, count)) {
+        snprintf(
+            err_buf,
+            sizeof(err_buf),
+            "expert background queue full or slot busy (MAX_BG_QUEUE=%u)",
+            MAX_BG_QUEUE
+        );
+        err = -1;
+    }
+    for (unsigned i = 0; i < count && err == 0; i++) {
         if (enqueue_one_bg_req(
                 r,
                 eff_tier,
@@ -2464,13 +2629,17 @@ static PyObject *py_cancel_stale_bg(PyObject *self, PyObject *args) {
              (r->slot_bg_w2_inf != NULL && r->slot_bg_w2_inf[d] > 0u));
         if (!started && !has_inf) {
             r->bg_cancelled_unstarted++;
+            if (r->slot_failed != NULL && d < r->dynamic_slots) {
+                r->slot_failed[d] = 0u;
+            }
             if (r->slot_ready != NULL && d < r->dynamic_slots) {
                 __atomic_store_n(&r->slot_ready[d], 1u, __ATOMIC_RELEASE);
             }
             unstarted[n_unstarted++] = (int32_t)d;
         } else if (!has_inf) {
             r->bg_aborted_partial++;
-            if (r->slot_ready != NULL && d < r->dynamic_slots) {
+            if (r->slot_ready != NULL && d < r->dynamic_slots &&
+                (r->slot_failed == NULL || r->slot_failed[d] == 0u)) {
                 __atomic_store_n(&r->slot_ready[d], 1u, __ATOMIC_RELEASE);
             }
             started_ready[n_started_ready++] = (int32_t)d;
@@ -2555,6 +2724,11 @@ static PyObject *py_wait_slot_ready(PyObject *self, PyObject *args) {
     uint64_t t0 = monotonic_ns();
     while (r->slot_ready != NULL &&
            __atomic_load_n(&r->slot_ready[slot], __ATOMIC_ACQUIRE) == 0u) {
+        if (r->slot_failed != NULL && r->slot_failed[slot] != 0u) {
+            snprintf(err_buf, sizeof(err_buf), "slot %u failed I/O and cannot become ready", slot);
+            err = -1;
+            break;
+        }
         if (r->slot_bg_qidx != NULL && r->slot_bg_qidx[slot] >= 0) {
             int qidx = (int)r->slot_bg_qidx[slot];
             if (qidx >= 0 && qidx < (int)MAX_BG_QUEUE && r->bg_queue[qidx].active) {
@@ -2573,6 +2747,10 @@ static PyObject *py_wait_slot_ready(PyObject *self, PyObject *args) {
                     err = -1;
                     break;
                 }
+            } else if (r->slot_failed != NULL && r->slot_failed[slot] != 0u) {
+                snprintf(err_buf, sizeof(err_buf), "slot %u failed I/O and cannot become ready", slot);
+                err = -1;
+                break;
             } else {
                 __atomic_store_n(&r->slot_ready[slot], 1u, __ATOMIC_RELEASE);
                 break;
@@ -2582,6 +2760,10 @@ static PyObject *py_wait_slot_ready(PyObject *self, PyObject *args) {
             err = -1;
             break;
         }
+    }
+    if (err == 0 && r->slot_failed != NULL && r->slot_failed[slot] != 0u) {
+        snprintf(err_buf, sizeof(err_buf), "slot %u failed I/O and cannot become ready", slot);
+        err = -1;
     }
     if (err == 0 && r->bg_queue_active > 0 && r->pending_w13 == 0 && r->pending_w2 == 0) {
         if (pump_bg_queue(r, true, false, err_buf, sizeof(err_buf)) < 0) {

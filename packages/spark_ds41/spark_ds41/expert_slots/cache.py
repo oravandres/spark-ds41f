@@ -4768,51 +4768,82 @@ class PooledLayerSlotView:
         )
         if not exps:
             return 0
+        had_prev = {s: (s in p._bg_prev_owner) for s in slots}
+        f_arr = np.full(len(exps), fidx, dtype=np.int32)
+        e_arr = np.asarray(exps, dtype=np.int32)
+        s_arr = np.asarray(slots, dtype=np.int32)
+        try:
+            if hasattr(p._mod, "enqueue_pool_bg_reads"):
+                eff_tier = (
+                    int(bg_tier)
+                    if bg_tier is not None
+                    else (
+                        int(getattr(p._mod, "BG_TIER_LOW", 1))
+                        if demand_nowait
+                        else int(getattr(p._mod, "BG_TIER_PRED", 0))
+                    )
+                )
+                eff_step = (
+                    int(target_step)
+                    if target_step is not None
+                    else (tick + 40 if demand_nowait else tick + 1)
+                )
+                default_prob = 0.10 if demand_nowait else 0.75
+                prob_list = [
+                    float(cand_probs.get(exp, default_prob))
+                    if cand_probs is not None
+                    else default_prob
+                    for exp in exps
+                ]
+                step_arr = np.full(len(exps), eff_step, dtype=np.int64)
+                prob_arr = np.asarray(prob_list, dtype=np.float32)
+                p._mod.enqueue_pool_bg_reads(
+                    p._reader,
+                    f_arr.tobytes(),
+                    e_arr.tobytes(),
+                    s_arr.tobytes(),
+                    step_arr.tobytes(),
+                    prob_arr.tobytes(),
+                    eff_tier,
+                )
+            else:
+                p._mod.submit_pool_reads(
+                    p._reader, f_arr.tobytes(), e_arr.tobytes(), s_arr.tobytes(), True
+                )
+        except Exception:
+            for exp, s in zip(exps, slots):
+                key = (self.view_id, exp)
+                p.bg_inflight_map.pop(key, None)
+                p.bg_slot_to_key.pop(s, None)
+                p.bg_demand_set.discard(key)
+                prev = p._bg_prev_owner.pop(s, None)
+                slot_intact = p.slot_ready_np[s] != 0
+                restored = False
+                if slot_intact and prev is not None:
+                    old_vid, old_exp, old_score, old_lc = prev
+                    if (
+                        0 <= old_vid < len(p.views)
+                        and 0 <= old_exp < p.views[old_vid].num_experts
+                        and int(p.views[old_vid].expert_to_slot_np[old_exp]) < 0
+                    ):
+                        p._set_owner(s, old_vid, old_exp)
+                        p.slot_probationary[s] = False
+                        p.slot_score[s] = float(old_score)
+                        p.slot_last_call[s] = int(old_lc)
+                        restored = True
+                if not restored:
+                    p._clear_owner(s)
+                    p.slot_probationary[s] = False
+                    p.slot_score[s] = 0.0
+                    p.slot_last_call[s] = 0
+                    if slot_intact and not had_prev[s] and s not in p._free_slots:
+                        p._free_slots.append(s)
+            raise
         for exp, s in zip(exps, slots):
             p.bg_inflight_map[(self.view_id, exp)] = s
             p.bg_slot_to_key[s] = (self.view_id, exp)
             if demand_nowait:
                 p.bg_demand_set.add((self.view_id, exp))
-        f_arr = np.full(len(exps), fidx, dtype=np.int32)
-        e_arr = np.asarray(exps, dtype=np.int32)
-        s_arr = np.asarray(slots, dtype=np.int32)
-        if hasattr(p._mod, "enqueue_pool_bg_reads"):
-            eff_tier = (
-                int(bg_tier)
-                if bg_tier is not None
-                else (
-                    int(getattr(p._mod, "BG_TIER_LOW", 1))
-                    if demand_nowait
-                    else int(getattr(p._mod, "BG_TIER_PRED", 0))
-                )
-            )
-            eff_step = (
-                int(target_step)
-                if target_step is not None
-                else (tick + 40 if demand_nowait else tick + 1)
-            )
-            default_prob = 0.10 if demand_nowait else 0.75
-            prob_list = [
-                float(cand_probs.get(exp, default_prob))
-                if cand_probs is not None
-                else default_prob
-                for exp in exps
-            ]
-            step_arr = np.full(len(exps), eff_step, dtype=np.int64)
-            prob_arr = np.asarray(prob_list, dtype=np.float32)
-            p._mod.enqueue_pool_bg_reads(
-                p._reader,
-                f_arr.tobytes(),
-                e_arr.tobytes(),
-                s_arr.tobytes(),
-                step_arr.tobytes(),
-                prob_arr.tobytes(),
-                eff_tier,
-            )
-        else:
-            p._mod.submit_pool_reads(
-                p._reader, f_arr.tobytes(), e_arr.tobytes(), s_arr.tobytes(), True
-            )
         self.lookahead_submitted += len(exps)
         return len(exps)
 
@@ -4892,52 +4923,66 @@ class PooledLayerSlotView:
             )
             prom_bytes = np.asarray(bg_s_list, dtype=np.int32).tobytes()
 
-        if raw_misses:
-            fidx = self._ensure_file_registered()
-            protected = set(hit_slots) | {s for _, s in bg_wait_slots}
-            miss_exps, miss_slots = p.allocate_slots(
-                self.view_id,
-                raw_misses,
-                protected_slots=protected,
-                is_prefill=is_prefill,
-                probationary=False,
-                stream_synced=stream_synced,
-                tick=tick,
-            )
-            if len(miss_exps) < len(raw_misses):
-                raise RuntimeError(
-                    f"GlobalExpertSlotPool had only {len(miss_exps)}/{len(raw_misses)} slots available"
+        pending_io_slots: list[int] = [s for _, s in bg_wait_slots]
+        try:
+            if raw_misses:
+                fidx = self._ensure_file_registered()
+                protected = set(hit_slots) | {s for _, s in bg_wait_slots}
+                miss_exps, miss_slots = p.allocate_slots(
+                    self.view_id,
+                    raw_misses,
+                    protected_slots=protected,
+                    is_prefill=is_prefill,
+                    probationary=False,
+                    stream_synced=stream_synced,
+                    tick=tick,
                 )
-            f_arr = np.full(len(miss_exps), fidx, dtype=np.int32)
-            e_arr = np.asarray(miss_exps, dtype=np.int32)
-            s_arr = np.asarray(miss_slots, dtype=np.int32)
-            p._mod.submit_pool_reads(
-                p._reader,
-                f_arr.tobytes(),
-                e_arr.tobytes(),
-                s_arr.tobytes(),
-                False,
-                prom_bytes,
-            )
-            p._w2_pending = True
-        elif prom_bytes:
-            self._ensure_file_registered()
-            p._mod.submit_pool_reads(
-                p._reader, b"", b"", b"", False, prom_bytes
-            )
-            p._w2_pending = True
+                pending_io_slots.extend(miss_slots)
+                if len(miss_exps) < len(raw_misses):
+                    raise RuntimeError(
+                        f"GlobalExpertSlotPool had only {len(miss_exps)}/{len(raw_misses)} slots available"
+                    )
+                f_arr = np.full(len(miss_exps), fidx, dtype=np.int32)
+                e_arr = np.asarray(miss_exps, dtype=np.int32)
+                s_arr = np.asarray(miss_slots, dtype=np.int32)
+                p._mod.submit_pool_reads(
+                    p._reader,
+                    f_arr.tobytes(),
+                    e_arr.tobytes(),
+                    s_arr.tobytes(),
+                    False,
+                    prom_bytes,
+                )
+                p._w2_pending = True
+            elif prom_bytes:
+                self._ensure_file_registered()
+                p._mod.submit_pool_reads(
+                    p._reader, b"", b"", b"", False, prom_bytes
+                )
+                p._w2_pending = True
 
-        if not is_prefill and self.file_idx >= 0:
-            p.cancel_stale_bg_for_view(self.file_idx, tick)
+            if not is_prefill and self.file_idx >= 0:
+                p.cancel_stale_bg_for_view(self.file_idx, tick)
 
-        if before_wait_w13 is not None:
-            before_wait_w13()
+            if before_wait_w13 is not None:
+                before_wait_w13()
 
-        p._mod.wait_role(p._reader, p._mod.ROLE_W13)
+            p._mod.wait_role(p._reader, p._mod.ROLE_W13)
+        except Exception:
+            for s in pending_io_slots:
+                p._clear_owner(s)
+            p._w2_pending = False
+            raise
 
         def _wait_w2() -> None:
             if p._w2_pending:
-                p._mod.wait_role(p._reader, p._mod.ROLE_W2)
+                try:
+                    p._mod.wait_role(p._reader, p._mod.ROLE_W2)
+                except Exception:
+                    for s in pending_io_slots:
+                        p._clear_owner(s)
+                    p._w2_pending = False
+                    raise
                 p._w2_pending = False
                 p.poll_completed_bg()
 
