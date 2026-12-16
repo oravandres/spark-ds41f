@@ -685,6 +685,24 @@ for line in Path("/opt/spark-ds41f/candidate/vllm/requirements/cuda.txt").read_t
 print("TileLang build checks passed")
 PY
 
+# Apply spark_ds41's TileLang CUDA header patches once at image build time
+# (after verifying the unmodified TileLang wheel RECORD above) so runtime
+# JIT compilation never mutates installed headers concurrently.
+RUN python3 - <<'PY'
+import importlib.util
+
+if importlib.util.find_spec("spark_ds41") is not None:
+    from spark_ds41.tilelang._cuda_headers import (
+        check_tilelang_cuda_headers,
+        patch_tilelang_cuda_headers,
+    )
+
+    patched = patch_tilelang_cuda_headers()
+    unpatched = check_tilelang_cuda_headers()
+    assert not unpatched, f"TileLang CUDA headers still unpatched: {unpatched}"
+    print("TileLang CUDA headers ready:", [p.name for p in patched] or "already patched")
+PY
+
 # The TileLang runtime with sparknet's collectives. The proxy is built here,
 # into SPARKNET_ROCE_CACHE_DIR, so no compiler runs when serving starts; the
 # one-shot kernels compile on a node's first prepare into the mounted TileLang

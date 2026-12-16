@@ -1013,5 +1013,89 @@ class SeriesIncludeCompositionTest(unittest.TestCase):
                     spark.read_series(arm_dir / "series")
 
 
+class TileLangCudaHeaderBuildTest(unittest.TestCase):
+    """TileLang CUDA template header edits run once at image build time,
+    leaving installed headers immutable during runtime JIT compilation."""
+
+    def _load_helper(self):
+        import importlib.util
+
+        helper_path = ROOT / "packages/spark_ds41/spark_ds41/tilelang/_cuda_headers.py"
+        self.assertTrue(helper_path.is_file(), f"missing {helper_path}")
+        spec = importlib.util.spec_from_file_location("_cuda_headers", helper_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_dockerfile_patches_headers_after_wheel_record_check_and_runtime_is_readonly(self) -> None:
+        stages = {}
+        for block in (ROOT / "docker/Dockerfile").read_text(encoding="utf-8").split("\nFROM ")[1:]:
+            header = block.splitlines()[0]
+            stages[header.split(" AS ")[-1] if " AS " in header else "final"] = block
+        tl_stage = stages["runtime-tilelang"]
+        record_pos = tl_stage.find(".dist-info/RECORD")
+        patch_pos = tl_stage.find("patch_tilelang_cuda_headers")
+        self.assertGreater(record_pos, 0)
+        self.assertGreater(patch_pos, record_pos)
+
+        sparse_mla = (
+            ROOT / "packages/spark_ds41/spark_ds41/tilelang/sparse_mla.py"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("fp4_h.write_text", sparse_mla)
+        self.assertNotIn("fp8_h.write_text", sparse_mla)
+        self.assertNotIn("src/tl_templates/cuda", sparse_mla)
+
+    def test_header_patcher_is_atomic_idempotent_and_concurrent_safe(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import os
+
+        mod = self._load_helper()
+        with tempfile.TemporaryDirectory() as temporary:
+            tl_dir = Path(temporary)
+            fp4 = tl_dir / "cuda_fp4.h"
+            fp8 = tl_dir / "cuda_fp8.h"
+            fp4_orig = f"// header\n{mod._OLD_FP4}\n// tail\n"
+            fp8_orig = f"// header\n{mod._OLD_FP8_ELIF}// tail\n"
+            fp4.write_text(fp4_orig, encoding="utf-8")
+            fp8.write_text(fp8_orig, encoding="utf-8")
+            fp4.chmod(0o644)
+            fp8.chmod(0o644)
+
+            self.assertEqual(
+                set(mod.check_tilelang_cuda_headers(tl_dir)),
+                {"cuda_fp4.h", "cuda_fp8.h"},
+            )
+            patched = mod.patch_tilelang_cuda_headers(tl_dir)
+            self.assertEqual({p.name for p in patched}, {"cuda_fp4.h", "cuda_fp8.h"})
+            self.assertEqual(mod.check_tilelang_cuda_headers(tl_dir), ())
+            self.assertIn("cvt.rn.bf16x2.e2m1x2", fp4.read_text(encoding="utf-8"))
+            self.assertNotIn(mod._OLD_FP8_ELIF, fp8.read_text(encoding="utf-8"))
+            self.assertEqual(fp4.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(fp8.stat().st_mode & 0o777, 0o644)
+
+            # Second call performs zero writes (inode and mtime unchanged).
+            fp4_stat = fp4.stat()
+            fp8_stat = fp8.stat()
+            self.assertEqual(mod.patch_tilelang_cuda_headers(tl_dir), ())
+            self.assertEqual(fp4.stat().st_ino, fp4_stat.st_ino)
+            self.assertEqual(fp8.stat().st_ino, fp8_stat.st_ino)
+
+            # Already-patched headers in a read-only directory succeed without writing.
+            tl_dir.chmod(0o555)
+            try:
+                self.assertEqual(mod.patch_tilelang_cuda_headers(tl_dir), ())
+            finally:
+                tl_dir.chmod(0o755)
+
+            # Concurrent patching from unpatched state produces identical files and no .tmp leaks.
+            fp4.write_text(fp4_orig, encoding="utf-8")
+            fp8.write_text(fp8_orig, encoding="utf-8")
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(lambda _: mod.patch_tilelang_cuda_headers(tl_dir), range(8)))
+            self.assertEqual(mod.check_tilelang_cuda_headers(tl_dir), ())
+            self.assertEqual(sorted(os.listdir(tl_dir)), ["cuda_fp4.h", "cuda_fp8.h"])
+
+
 if __name__ == "__main__":
     unittest.main()

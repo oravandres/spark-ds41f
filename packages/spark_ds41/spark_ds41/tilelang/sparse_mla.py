@@ -358,61 +358,9 @@ def sparse_mla_fwd_v41(
             SwaRecords, IdxRecords, chunk, staged_swa, staged_idx, copy_slot
         )
 
-    from contextlib import suppress
-    from pathlib import Path
-
-    tl_cuda_dir = Path(tilelang.__file__).resolve().parent / "src/tl_templates/cuda"
-    with suppress(OSError):
-        fp4_h = tl_cuda_dir / "cuda_fp4.h"
-        if fp4_h.is_file():
-            fp4_txt = fp4_h.read_text()
-            old_fp4 = (
-                "TL_DEVICE __nv_bfloat162\n"
-                "__tl_cvt_fp4x2_to_bfloat162(const __nv_fp4x2_storage_t src) {\n"
-                "  float2 tmp = __tl_cvt_fp4x2_to_float2(src);\n"
-                "  return __floats2bfloat162_rn(tmp.x, tmp.y);\n"
-                "}"
-            )
-            if "cvt.rn.bf16x2.e2m1x2" not in fp4_txt and old_fp4 in fp4_txt:
-                fp4_h.write_text(
-                    fp4_txt.replace(
-                        old_fp4,
-                        "TL_DEVICE __nv_bfloat162\n"
-                        "__tl_cvt_fp4x2_to_bfloat162(const __nv_fp4x2_storage_t src) {\n"
-                        "#if (__CUDACC_VER_MAJOR__ > 13 ||                                              \\\n"
-                        "     (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)) &&             \\\n"
-                        "    defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)\n"
-                        "  uint16_t in_u16 = static_cast<uint16_t>(src);\n"
-                        "  unsigned int out;\n"
-                        "  asm volatile(\"{\\n\"\n"
-                        "               \".reg .b8 byte0;\\n\"\n"
-                        "               \"mov.b16 {byte0, _}, %1;\\n\"\n"
-                        "               \"cvt.rn.bf16x2.e2m1x2 %0, byte0;\\n\"\n"
-                        "               \"}\\n\"\n"
-                        "               : \"=r\"(out)\n"
-                        "               : \"h\"(in_u16));\n"
-                        "  return *reinterpret_cast<__nv_bfloat162 *>(&out);\n"
-                        "#else\n"
-                        "  float2 tmp = __tl_cvt_fp4x2_to_float2(src);\n"
-                        "  return __floats2bfloat162_rn(tmp.x, tmp.y);\n"
-                        "#endif\n"
-                        "}",
-                    )
-                )
-        fp8_h = tl_cuda_dir / "cuda_fp8.h"
-        if fp8_h.is_file():
-            fp8_txt = fp8_h.read_text()
-            old_fp8_elif = (
-                "#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)\n"
-                "  // fp8 -> half2, then two exact cvt.bf16.f16 (no fp32 detour).\n"
-                "  __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(x, __NV_E4M3);\n"
-                "  __nv_bfloat162_raw b;\n"
-                "  asm(\"cvt.rn.bf16.f16 %0, %1;\" : \"=h\"(b.x) : \"h\"(h.x));\n"
-                "  asm(\"cvt.rn.bf16.f16 %0, %1;\" : \"=h\"(b.y) : \"h\"(h.y));\n"
-                "  return *reinterpret_cast<__nv_bfloat162 *>(&b);\n"
-            )
-            if old_fp8_elif in fp8_txt:
-                fp8_h.write_text(fp8_txt.replace(old_fp8_elif, ""))
+    # TileLang's cuda_fp4.h / cuda_fp8.h template headers are patched once at
+    # image build time by spark_ds41.tilelang._cuda_headers so runtime JIT
+    # compilation never mutates installed headers concurrently.
 
     @T.macro
     def dequant_swa(staged_swa, staged_swa_fp8, KV_shared):
