@@ -280,7 +280,7 @@ def replay_rows(
 class CEDState:
     """Stable per-model staging buffers shared by dummy, capture, and runtime."""
 
-    _STAGE_RING_SIZE = 4
+    _STAGE_RING_SIZE = 8
 
     def __init__(
         self, max_requests: int, max_tokens: int, capacities: tuple[int, ...], device
@@ -309,8 +309,42 @@ class CEDState:
         )
         self._limits_host_np = tuple(t.numpy() for t in self._limits_host_ring)
         self._floors_host_np = tuple(t.numpy() for t in self._floors_host_ring)
+        self._stage_ring_events = (
+            tuple(
+                torch.cuda.Event(blocking=False)
+                for _ in range(self._STAGE_RING_SIZE)
+            )
+            if pin
+            else None
+        )
+        self._stage_ring_in_flight: list[bool] = [False] * self._STAGE_RING_SIZE
+        self._stage_ring_tags: list[int] = [0] * self._STAGE_RING_SIZE
         self._stage_ring_idx = 0
         self._staged_floors: list[int | None] = [None] * max_requests
+
+    def _acquire_stage_slot(self) -> int:
+        ring_slot = self._stage_ring_idx % self._STAGE_RING_SIZE
+        self._stage_ring_idx += 1
+        events = self._stage_ring_events
+        if (
+            events is not None
+            and self._stage_ring_in_flight[ring_slot]
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            if not events[ring_slot].query():
+                from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+
+                with gpu_sync_allowed():
+                    events[ring_slot].synchronize()
+            self._stage_ring_in_flight[ring_slot] = False
+        self._stage_ring_tags[ring_slot] = self._stage_ring_idx
+        return ring_slot
+
+    def _record_stage_slot(self, ring_slot: int) -> None:
+        events = self._stage_ring_events
+        if events is not None and not torch.cuda.is_current_stream_capturing():
+            events[ring_slot].record()
+            self._stage_ring_in_flight[ring_slot] = True
 
     def warmup(
         self, hidden_size: int, hc_mult: int, *, pipeline: bool, sink_columns: bool
@@ -404,8 +438,7 @@ class CEDState:
         # A request keeps at most its limit of rows: all of them, the window, or
         # the rows from its replay floor on.
         if nr > 0:
-            ring_slot = self._stage_ring_idx % self._STAGE_RING_SIZE
-            self._stage_ring_idx += 1
+            ring_slot = self._acquire_stage_slot()
             limits_host = self._limits_host_ring[ring_slot][:nr]
             floors_host = self._floors_host_ring[ring_slot][:nr]
             self._limits_host_np[ring_slot][:nr] = [
@@ -418,6 +451,7 @@ class CEDState:
             self._floors_host_np[ring_slot][:nr] = floors_list
             self.limits[:nr].copy_(limits_host, non_blocking=True)
             self.floors[:nr].copy_(floors_host, non_blocking=True)
+            self._record_stage_slot(ring_slot)
             self._staged_floors[:nr] = floors_list
         ced_kernels.requests(
             starts,
@@ -449,11 +483,11 @@ class CEDState:
         floors_list = [int(f) for f in floors]
         if self._staged_floors[:nr] == floors_list:
             return
-        ring_slot = self._stage_ring_idx % self._STAGE_RING_SIZE
-        self._stage_ring_idx += 1
+        ring_slot = self._acquire_stage_slot()
         floors_host = self._floors_host_ring[ring_slot][:nr]
         self._floors_host_np[ring_slot][:nr] = floors_list
         self.floors[:nr].copy_(floors_host, non_blocking=True)
+        self._record_stage_slot(ring_slot)
         self._staged_floors[:nr] = floors_list
 
     def prepare_cudagraph_replay(

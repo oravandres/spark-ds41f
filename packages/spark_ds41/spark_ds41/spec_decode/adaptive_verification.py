@@ -319,8 +319,16 @@ class AdaptiveVerificationManager:
         )
         self._confidence_probs = self._confidence_buffer[0]
         self._planned_probs = self._confidence_buffer[-1]
-        self._realloc_ring_size = 4
+        self._realloc_ring_size = 8
         self._realloc_ring_idx = 0
+        self._realloc_batch_seq = 0
+        self._realloc_ring_tags: list[int] = [0] * self._realloc_ring_size
+        self._realloc_ring_events = (
+            [torch.cuda.Event(blocking=False) for _ in range(self._realloc_ring_size)]
+            if device.type == "cuda"
+            else None
+        )
+        self._realloc_ring_in_flight: list[bool] = [False] * self._realloc_ring_size
         self._realloc_host_ring = torch.empty(
             (self._realloc_ring_size, 2 * max_num_reqs),
             dtype=torch.int32,
@@ -1222,9 +1230,27 @@ class AdaptiveVerificationManager:
         if draft_budget and num_reqs == 1:
             scheduled_drafts[0] = draft_budget
         ring_size = getattr(self, "_realloc_ring_size", 0)
+        used_realloc_slot: int | None = None
         if ring_size > 0 and num_reqs <= self._realloc_host_np.shape[1] // 2:
             slot = (getattr(self, "_realloc_ring_idx", 0) + 1) % ring_size
             self._realloc_ring_idx = slot
+            ring_events = getattr(self, "_realloc_ring_events", None)
+            ring_in_flight = getattr(self, "_realloc_ring_in_flight", None)
+            if (
+                ring_events is not None
+                and ring_in_flight is not None
+                and ring_in_flight[slot]
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                if not ring_events[slot].query():
+                    with gpu_sync_allowed():
+                        ring_events[slot].synchronize()
+                ring_in_flight[slot] = False
+            self._realloc_batch_seq = getattr(self, "_realloc_batch_seq", 0) + 1
+            ring_tags = getattr(self, "_realloc_ring_tags", None)
+            if ring_tags is not None:
+                ring_tags[slot] = self._realloc_batch_seq
+            used_realloc_slot = slot
             host_np = self._realloc_host_np[slot]
             host_np[:num_reqs] = scheduled_drafts
             host_np[num_reqs : 2 * num_reqs] = num_non_draft_tokens
@@ -1280,6 +1306,7 @@ class AdaptiveVerificationManager:
             drafted=draft_budget > 0,
         )
         admitted_drafts: AdmittedDraftCounts | None = None
+        copied_admitted_on_copy_stream = False
         if self._copy_admitted_drafts_to_host and (
             0 < draft_budget < int(scheduled_drafts.sum())
         ):
@@ -1290,11 +1317,27 @@ class AdaptiveVerificationManager:
                 with stream(self._copy_stream, current_stream):
                     admitted_cpu.copy_(capacities, non_blocking=True)
                     self._admitted_drafts_event.record()
+                copied_admitted_on_copy_stream = True
             else:
                 admitted_cpu.copy_(capacities)
             admitted_drafts = AdmittedDraftCounts(
                 admitted_cpu, self._admitted_drafts_event
             )
+        if used_realloc_slot is not None:
+            ring_events = getattr(self, "_realloc_ring_events", None)
+            ring_in_flight = getattr(self, "_realloc_ring_in_flight", None)
+            if (
+                ring_events is not None
+                and ring_in_flight is not None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                rec_stream = (
+                    self._copy_stream
+                    if copied_admitted_on_copy_stream
+                    else torch.cuda.current_stream(self.req_states.device)
+                )
+                ring_events[used_realloc_slot].record(rec_stream)
+                ring_in_flight[used_realloc_slot] = True
         self.step_admitted_draft_tokens = admitted_drafts
         return (
             self._cu_num_logits[: num_reqs + 1],

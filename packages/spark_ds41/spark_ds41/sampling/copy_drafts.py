@@ -98,9 +98,13 @@ class CopyDrafter:
         )
         self.planned = torch.zeros_like(self.confidences)
         # Ring of pre-allocated buffers and events for async output delivery of
-        # alloc without per-step tensor or event allocation.
-        self._ring_size = 3
+        # alloc without per-step tensor or event allocation (sized to match the
+        # 8-slot async output/sampling rings under PP + async scheduling).
+        self._ring_size = 8
         self._ring_idx = 0
+        self._batch_seq = 0
+        self._ring_tags: list[int] = [0] * self._ring_size
+        self._ring_in_flight: list[bool] = [False] * self._ring_size
         self._alloc_buffers = [
             CpuGpuBuffer(max_reqs, dtype=torch.int32, device=device)
             for _ in range(self._ring_size)
@@ -225,6 +229,19 @@ class CopyDrafter:
         allocation's asynchronous host copy is attached before DSpark runs.
         """
         self._ring_idx = (self._ring_idx + 1) % self._ring_size
+        if (
+            self._ring_in_flight[self._ring_idx]
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            ev = self._ring_events[self._ring_idx]
+            if not ev.query():
+                from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+
+                with gpu_sync_allowed():
+                    ev.synchronize()
+            self._ring_in_flight[self._ring_idx] = False
+        self._batch_seq += 1
+        self._ring_tags[self._ring_idx] = self._batch_seq
         self.alloc = self._alloc_buffers[self._ring_idx].gpu
         num_reqs = idx_mapping.shape[0]
         if verified is None:
@@ -312,6 +329,7 @@ class CopyDrafter:
             num_reqs=num_reqs,
             alloc_event=self._ring_events[idx],
         )
+        self._ring_in_flight[idx] = True
 
     def propose(
         self,

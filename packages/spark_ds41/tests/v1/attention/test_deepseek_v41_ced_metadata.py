@@ -1186,3 +1186,44 @@ def test_ced_state_cudagraph_replay_matches_eager_stage(monkeypatch):
         assert torch.equal(captured.replay_start[:4], eager.replay_start[:4])
         assert torch.equal(captured.request_positions[:4], eager.request_positions[:4])
         assert torch.equal(captured.starts[:5], eager.starts[:5])
+
+
+def test_ced_state_stage_ring_eight_outstanding_batches_and_delayed_sync():
+    """CEDState holds 8 distinct pinned host staging slots and synchronizes a
+    still-in-flight slot before overwriting it on wraparound."""
+    state = CEDState(4, 256, (128, 256), "cuda")
+    assert state._STAGE_RING_SIZE == 8
+
+    class _DelayedEvent:
+        def __init__(self):
+            self.done = True
+            self.synced = 0
+
+        def record(self, stream=None):
+            self.done = False
+
+        def query(self):
+            return self.done
+
+        def synchronize(self):
+            self.synced += 1
+            self.done = True
+
+    state._stage_ring_events = tuple(_DelayedEvent() for _ in range(8))
+    for batch in range(1, 9):
+        state.stage_floors([batch, batch * 2, batch * 3, batch * 4])
+    assert state._stage_ring_tags == list(range(1, 9))
+    assert all(ev.synced == 0 for ev in state._stage_ring_events)
+    for i in range(8):
+        assert state._floors_host_np[i][:4].tolist() == [
+            i + 1,
+            (i + 1) * 2,
+            (i + 1) * 3,
+            (i + 1) * 4,
+        ]
+
+    # Batch 9 wraps onto slot 0 while batch 1's event is still delayed.
+    state.stage_floors([9, 18, 27, 36])
+    assert state._stage_ring_events[0].synced == 1
+    assert state._stage_ring_tags[0] == 9
+    assert state._floors_host_np[0][:4].tolist() == [9, 18, 27, 36]

@@ -1924,3 +1924,63 @@ def test_dead_rows_estimator_recovers_after_zero_acceptance_burst():
         f"Estimator failed to recover: slope={est.slope.item():.3f}, "
         f"intercepts={est.intercepts.tolist()}"
     )
+
+
+def test_adaptive_realloc_ring_eight_outstanding_batches_and_delayed_sync(monkeypatch):
+    """AdaptiveVerificationManager sizes its reallocation ring to 8 slots and
+    synchronizes a delayed slot before overwriting it on batch 9."""
+    mgr = make_manager(np.ones((2, 5), dtype=np.float32), row_cost=0.035)
+    mgr.num_draft_steps = 5
+    mgr.req_states.device = torch.device("cpu")
+    mgr._realloc_ring_size = 8
+    mgr._realloc_ring_idx = 0
+    mgr._realloc_batch_seq = 0
+    mgr._realloc_ring_tags = [0] * 8
+    mgr._realloc_host_ring = torch.zeros((8, 4), dtype=torch.int32)
+    mgr._realloc_host_np = mgr._realloc_host_ring.numpy()
+    mgr._realloc_gpu_ring = torch.zeros((8, 4), dtype=torch.int32)
+    mgr._batch_draft_capacity = mgr._realloc_gpu_ring[0, :2]
+    mgr._num_non_draft_tokens = mgr._realloc_gpu_ring[0, 2:4]
+    mgr._cu_num_logits = torch.zeros(3, dtype=torch.int32)
+    mgr.query_start_loc = torch.zeros(3, dtype=torch.int32)
+    mgr._copy_admitted_drafts_to_host = False
+
+    class _DelayedEvent:
+        def __init__(self):
+            self.done = True
+            self.synced = 0
+
+        def record(self, stream=None):
+            self.done = False
+
+        def query(self):
+            return self.done
+
+        def synchronize(self):
+            self.synced += 1
+            self.done = True
+
+    mgr._realloc_ring_events = [_DelayedEvent() for _ in range(8)]
+    mgr._realloc_ring_in_flight = [False] * 8
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None: None)
+    monkeypatch.setattr(
+        adaptive_module.tilelang_inputs,
+        "adaptive_offsets",
+        lambda *a, **kw: (torch.zeros(1, dtype=torch.int64), torch.zeros(1, dtype=torch.int32)),
+    )
+
+    idx_map = torch.tensor([0], dtype=torch.int64)
+    used_slots = []
+    for _ in range(8):
+        mgr._batch_budget = ({"low": 2}, {"low": 1}, 2)
+        mgr.reallocate_drafts(["low"], idx_map)
+        used_slots.append(mgr._realloc_ring_idx)
+    assert len(set(used_slots)) == 8
+    assert sorted(mgr._realloc_ring_tags) == list(range(1, 9))
+    assert all(ev.synced == 0 for ev in mgr._realloc_ring_events)
+
+    mgr._batch_budget = ({"low": 2}, {"low": 1}, 2)
+    mgr.reallocate_drafts(["low"], idx_map)
+    assert mgr._realloc_ring_events[used_slots[0]].synced == 1
+    assert mgr._realloc_ring_tags[used_slots[0]] == 9

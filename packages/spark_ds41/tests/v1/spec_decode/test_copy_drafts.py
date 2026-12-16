@@ -1099,7 +1099,7 @@ def test_async_alloc_ring_wrap_with_two_inflight_outputs_and_busy_copy_stream():
             consume_oldest()
     while pending:
         consume_oldest()
-    assert len(seen_buffers) == len(seen_events) == drafter._ring_size == 3
+    assert len(seen_buffers) == len(seen_events) == drafter._ring_size == 8
     assert len(completed) == 12
     # Reusing a pinned ring view cannot mutate an already delivered output list.
     for step, output in enumerate(completed):
@@ -1848,3 +1848,61 @@ def test_short_requests_skip_hash_index_and_clear():
     drafter.add_request(s0_reuse)
     drafter.apply_staged_writes()
     assert drafter._slot_indexed[s0_reuse] is False
+
+
+def test_copy_drafter_eight_outstanding_batches_delayed_consumer():
+    """With 8 outstanding unconsumed async outputs, CopyDrafter must use 8
+    distinct buffers/events and sync the reused slot before wrapping onto it."""
+    states = _request_state(1024)
+    drafter = _drafter(states)
+    assert drafter._ring_size == 8
+    s0 = _set_history(states, "r0", np.arange(10, 110, dtype=np.int32))
+    drafter.add_request(s0)
+    drafter.apply_staged_writes()
+
+    class _DelayedEvent:
+        def __init__(self):
+            self.done = True
+            self.synced = 0
+
+        def record(self, stream=None):
+            self.done = False
+
+        def query(self):
+            return self.done
+
+        def synchronize(self):
+            self.synced += 1
+            self.done = True
+
+    class _FakeAsyncOut:
+        def attach_copy_draft_alloc(
+            self, buf, copy_stream, main_stream, *, num_reqs=None, alloc_event=None
+        ):
+            self.buf = buf
+            self.alloc_event = alloc_event
+            alloc_event.record(copy_stream)
+
+    drafter._ring_events = [_DelayedEvent() for _ in range(drafter._ring_size)]
+    idx = torch.tensor([s0], dtype=torch.int64, device=DEVICE)
+    one = torch.ones(1, dtype=torch.int32, device=DEVICE)
+    zero = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+    stream = torch.cuda.current_stream()
+
+    seen_ptrs = []
+    first_slot = None
+    for step in range(1, 9):
+        ao = _FakeAsyncOut()
+        drafter.prepare_alloc(idx, one, zero, None)
+        if first_slot is None:
+            first_slot = drafter._ring_idx
+        drafter.attach_async_output(ao, 1, stream, stream)
+        seen_ptrs.append(ao.buf.gpu.data_ptr())
+    assert len(set(seen_ptrs)) == 8
+    assert sorted(drafter._ring_tags) == list(range(1, 9))
+    assert all(ev.synced == 0 for ev in drafter._ring_events)
+
+    # Batch 9 wraps onto first_slot while still delayed -> must sync before reuse.
+    drafter.prepare_alloc(idx, one, zero, None)
+    assert drafter._ring_events[first_slot].synced == 1
+    assert drafter._ring_tags[first_slot] == 9
