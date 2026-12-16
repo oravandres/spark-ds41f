@@ -213,6 +213,7 @@ class EngramDiskRows:
         if not 0 < self.columns <= ALL_COLUMNS:
             raise ValueError(f"Engram reader columns must be a nonzero 24-bit mask: {columns:#x}")
         self.max_lookups = int(max_lookups)
+        self.ids_timeout_s = float(ids_timeout_s)
         self.check_early = bool(check_early)
         self.timeline_enabled = bool(timeline)
         self.cache_rows = int(cache_rows)
@@ -323,8 +324,9 @@ class EngramDiskRows:
                 self.ids[:count].copy_(ids_flat[:count], non_blocking=True)
         _check(driver.cuStreamWriteValue32(stream.cuda_stream, self._ids_seq_device, self._sequence, 0),
                "cuStreamWriteValue32")
+        submit_timeout_s = max(60.0, float(getattr(self, "ids_timeout_s", 60.0)))
         self.native.submit(
-            self._reader, self._sequence, count, 60.0, early, int(has_unknown)
+            self._reader, self._sequence, count, submit_timeout_s, early, int(has_unknown)
         )
 
     def prefetch(self, ids: np.ndarray) -> None:
@@ -332,7 +334,8 @@ class EngramDiskRows:
         on the host) without advancing or modifying the GPU step buffers."""
         self.raise_if_failed()
         arr = np.ascontiguousarray(ids, dtype=np.int64).reshape(-1)
-        self.native.prefetch(self._reader, arr, 60.0)
+        prefetch_timeout_s = max(60.0, float(getattr(self, "ids_timeout_s", 60.0)))
+        self.native.prefetch(self._reader, arr, prefetch_timeout_s)
 
     def gather(self, out: torch.Tensor, ids: torch.Tensor, num_tokens: torch.Tensor) -> None:
         """Wait for the staged step's rows and dequantize the first ``num_tokens``
