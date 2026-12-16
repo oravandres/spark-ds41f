@@ -1,0 +1,3 @@
+0025-Fix-DeepSeek-V4.1-protocol-key-subtrees-and-tool-nam.patch
+0026-Honor-chat_template_kwargs-thinking_mode.patch
+0027-Bound-silent-DSML-parser-buffering-in-tool-states.patch
