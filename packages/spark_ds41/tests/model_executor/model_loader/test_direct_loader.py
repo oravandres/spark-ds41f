@@ -711,6 +711,182 @@ def test_prebuilt_native_helpers_resolve_without_compiler(tmp_path, monkeypatch)
         assert mod._build() == expected
 
 
+def test_bounce_ring_fault_drain_and_alignment_c99(tmp_path):
+    """Compile _bounce.c against mocked io_uring/CUDA to verify:
+    1. A host_copy fault poisons the ring so unsubmitted SQEs cannot be reused.
+    2. A permanent io_uring_wait_cqe error breaks out instead of spinning.
+    3. Bounce buffers align to at least the host page size (including 64 KiB pages)."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("C compiler not installed in runtime image")
+
+    direct_io_dir = Path(direct_loader.__file__).resolve().parent
+    mock_inc = tmp_path / "inc"
+    mock_inc.mkdir()
+    (mock_inc / "liburing.h").write_text(
+        """
+#ifndef MOCK_LIBURING_H
+#define MOCK_LIBURING_H
+#include <errno.h>
+#include <stdint.h>
+#include <sys/uio.h>
+struct io_uring { int dummy; };
+struct io_uring_sqe { uint64_t data; };
+struct io_uring_cqe { uint64_t data; int res; };
+extern int mock_wait_status, mock_wait_calls, mock_sqes_prepared, mock_sqes_submitted, mock_queue_exits;
+static inline int io_uring_queue_init(unsigned e, struct io_uring *r, unsigned f) {
+    (void)e; (void)f; r->dummy = 1; return 0;
+}
+static inline void io_uring_queue_exit(struct io_uring *r) { r->dummy = 0; mock_queue_exits++; }
+static inline int io_uring_register_buffers(struct io_uring *r, const struct iovec *v, unsigned n) {
+    (void)r; (void)v; (void)n; return 0;
+}
+static inline struct io_uring_sqe *io_uring_get_sqe(struct io_uring *r) {
+    static struct io_uring_sqe sqes[32]; (void)r; return &sqes[mock_sqes_prepared++ % 32];
+}
+static inline void io_uring_prep_read_fixed(struct io_uring_sqe *s, int fd, void *b, unsigned n, uint64_t o, int i) {
+    (void)s; (void)fd; (void)b; (void)n; (void)o; (void)i;
+}
+static inline void io_uring_sqe_set_data64(struct io_uring_sqe *s, uint64_t d) { s->data = d; }
+static inline int io_uring_submit(struct io_uring *r) {
+    (void)r; int d = mock_sqes_prepared - mock_sqes_submitted; mock_sqes_submitted = mock_sqes_prepared; return d;
+}
+static inline int io_uring_wait_cqe(struct io_uring *r, struct io_uring_cqe **c) {
+    static struct io_uring_cqe fallback = {0, -EIO};
+    (void)r; mock_wait_calls++;
+    if (mock_wait_calls <= 3) { *c = NULL; return mock_wait_status; }
+    *c = &fallback; return 0;
+}
+static inline uint64_t io_uring_cqe_get_data64(struct io_uring_cqe *c) { return c ? c->data : 0; }
+static inline void io_uring_cqe_seen(struct io_uring *r, struct io_uring_cqe *c) { (void)r; (void)c; }
+#endif
+""",
+        encoding="utf-8",
+    )
+    harness = tmp_path / "harness.c"
+    harness.write_text(
+        """
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#define IO_ALIGNMENT 4096
+#define IO_SCRATCH_BYTES (64 << 10)
+static long mock_page_size = 65536;
+static long mock_sysconf(int name) { return name == _SC_PAGESIZE ? mock_page_size : sysconf(name); }
+#define sysconf mock_sysconf
+static size_t io_buffer_alignment(size_t size) {
+    long page = sysconf(_SC_PAGESIZE);
+    size_t align = IO_ALIGNMENT;
+    if (page > 0 && (size_t)page > align &&
+        ((size_t)page & ((size_t)page - 1)) == 0 &&
+        (size % (size_t)page) == 0) {
+        align = (size_t)page;
+    }
+    return align;
+}
+typedef struct { char message[512]; } failure_t;
+typedef int cudaError_t;
+typedef void *cudaStream_t;
+#define cudaSuccess 0
+#define cudaHostRegisterDefault 0
+#define cudaStreamNonBlocking 0
+#define cudaMemcpyHostToDevice 1
+int mock_wait_status = -EBADF, mock_wait_calls = 0, mock_sqes_prepared = 0, mock_sqes_submitted = 0, mock_queue_exits = 0;
+static int mock_host_copy_fail = 0;
+static const char *cudaGetErrorString(cudaError_t s) { return s ? "mock cuda error" : "no error"; }
+static bool cuda_ok(cudaError_t s, const char *op, failure_t *f) {
+    if (s == cudaSuccess) return true;
+    snprintf(f->message, sizeof(f->message), "%s: %s", op, cudaGetErrorString(s));
+    return false;
+}
+static cudaError_t cudaGetDevice(int *d) { *d = 0; return 0; }
+static cudaError_t cudaSetDevice(int d) { (void)d; return 0; }
+static cudaError_t cudaHostRegister(void *p, size_t s, unsigned f) { (void)p; (void)s; (void)f; return 0; }
+static cudaError_t cudaHostUnregister(void *p) { (void)p; return 0; }
+static cudaError_t cudaStreamCreateWithFlags(cudaStream_t *s, unsigned f) { (void)f; *s = (void *)1; return 0; }
+static cudaError_t cudaStreamDestroy(cudaStream_t s) { (void)s; return 0; }
+static cudaError_t cudaStreamSynchronize(cudaStream_t s) { (void)s; return 0; }
+static cudaError_t cudaMemcpy2DAsync(void *d, size_t dp, const void *s, size_t sp, size_t w, size_t h, int k, cudaStream_t st) {
+    (void)d; (void)dp; (void)s; (void)sp; (void)w; (void)h; (void)k; (void)st; return 0;
+}
+static cudaError_t cudaMemcpyAsync(void *d, const void *s, size_t b, int k, cudaStream_t st) {
+    (void)d; (void)s; (void)b; (void)k; (void)st; return mock_host_copy_fail ? 1 : 0;
+}
+static bool validate_direct_range(int fd, int64_t o, int64_t b, failure_t *f) {
+    (void)fd; (void)o; (void)b; (void)f; return true;
+}
+typedef struct {
+    int fd; int64_t offset, bytes; char *destination;
+    bool expand_bf16, host_copy; int64_t rows, source_stride, destination_stride;
+} read_job_t;
+#include "_bounce.c"
+int main(void) {
+    char dst[64] = {0}, src[64] = {0};
+    failure_t f1 = {{0}};
+    mock_page_size = 65536;
+    bounce_ring_t *r1 = bounce_create(0, 4, &f1);
+    assert(r1 != NULL);
+    assert(((uintptr_t)r1->buffers % 65536u) == 0);
+    read_job_t jobs1[2] = {
+        { .fd = 3, .offset = 0, .bytes = 64, .destination = dst, .rows = 1, .source_stride = 64, .destination_stride = 64 },
+        { .fd = -1, .offset = (int64_t)(uintptr_t)src, .bytes = 64, .destination = dst, .host_copy = true, .rows = 1 },
+    };
+    mock_host_copy_fail = 1;
+    mock_sqes_prepared = mock_sqes_submitted = mock_queue_exits = 0;
+    assert(!bounce_execute(r1, jobs1, 2, &f1));
+    assert(r1->poisoned && !r1->ring_ready && mock_queue_exits == 1);
+    failure_t f1_again = {{0}};
+    assert(!bounce_execute(r1, jobs1, 1, &f1_again));
+    assert(strstr(f1_again.message, "unusable") != NULL);
+    bounce_release(r1);
+
+    failure_t f2 = {{0}};
+    bounce_ring_t *r2 = bounce_create(0, 4, &f2);
+    assert(r2 != NULL);
+    read_job_t job2 = { .fd = 3, .offset = 0, .bytes = 64, .destination = dst, .rows = 1, .source_stride = 64, .destination_stride = 64 };
+    mock_host_copy_fail = 0;
+    mock_wait_status = -EBADF;
+    mock_wait_calls = mock_sqes_prepared = mock_sqes_submitted = mock_queue_exits = 0;
+    assert(!bounce_execute(r2, &job2, 1, &f2));
+    assert(mock_wait_calls == 1);
+    assert(r2->poisoned && !r2->ring_ready && mock_queue_exits == 1);
+    bounce_release(r2);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    binary = tmp_path / "harness"
+    subprocess.run(
+        [
+            cc,
+            "-O2",
+            "-std=c99",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{mock_inc}",
+            f"-I{direct_io_dir}",
+            str(harness),
+            "-lpthread",
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
+    subprocess.run([str(binary)], check=True)
+
+
 
 def test_select_buddy_sponge_target_covers_both_4k_and_64k_kernels():
     buddy_4k = (

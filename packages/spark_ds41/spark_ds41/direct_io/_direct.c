@@ -8,6 +8,18 @@
 #include <fcntl.h>
 #define IO_ALIGNMENT 4096
 #define IO_SCRATCH_BYTES (64 << 10)
+
+static size_t io_buffer_alignment(size_t size) {
+    long page = sysconf(_SC_PAGESIZE);
+    size_t align = IO_ALIGNMENT;
+    if (page > 0 && (size_t)page > align &&
+        ((size_t)page & ((size_t)page - 1)) == 0 &&
+        (size % (size_t)page) == 0) {
+        align = (size_t)page;
+    }
+    return align;
+}
+
 typedef struct {
     void *scratch;
     int scratch_bytes;
@@ -29,7 +41,7 @@ static PyObject *py_direct_reader(PyObject *self, PyObject *args) {
     direct_reader_t *reader = calloc(1, sizeof(*reader));
     if (!reader) return PyErr_NoMemory();
     reader->scratch_bytes = IO_SCRATCH_BYTES;
-    int error = posix_memalign(&reader->scratch, IO_ALIGNMENT, IO_SCRATCH_BYTES);
+    int error = posix_memalign(&reader->scratch, io_buffer_alignment(IO_SCRATCH_BYTES), IO_SCRATCH_BYTES);
     if (error) { free(reader); return PyErr_Format(PyExc_RuntimeError, "metadata scratch: %s", strerror(error)); }
     pthread_mutex_init(&reader->mutex, NULL);
     PyObject *capsule = PyCapsule_New(reader, "direct_io.reader", delete_reader);

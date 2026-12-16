@@ -140,7 +140,7 @@ static bounce_ring_t *bounce_create(int device, unsigned depth, failure_t *failu
     pthread_cond_init(&ring->drained, NULL);
     ring->device = device;
     ring->depth = depth;
-    int error = posix_memalign((void **)&ring->buffers, IO_ALIGNMENT, BOUNCE_BYTES);
+    int error = posix_memalign((void **)&ring->buffers, io_buffer_alignment(BOUNCE_BYTES), BOUNCE_BYTES);
     if (error) goto failed;
     if (!cuda_ok(cudaSetDevice(device), "select ring device", failure) ||
         !cuda_ok(cudaHostRegister(ring->buffers, BOUNCE_BYTES, cudaHostRegisterDefault),
@@ -204,9 +204,12 @@ static bool bounce_execute(bounce_ring_t *ring, read_job_t *jobs, size_t count,
         while (!failure->message[0] && next < count && outstanding + pending < ring->depth) {
             read_job_t *job = &jobs[next];
             if (job->host_copy) {
-                cuda_ok(cudaMemcpyAsync(job->destination, (void *)(uintptr_t)job->offset,
+                if (!cuda_ok(cudaMemcpyAsync(job->destination, (void *)(uintptr_t)job->offset,
                     job->bytes, cudaMemcpyHostToDevice, ring->stream),
-                    "copy checkpoint metadata", failure);
+                    "copy checkpoint metadata", failure)) {
+                    ring->poisoned = true;
+                    break;
+                }
                 next++;
                 continue;
             }
@@ -279,6 +282,7 @@ static bool bounce_execute(bounce_ring_t *ring, read_job_t *jobs, size_t count,
                 if (status != -EINTR && status != -EAGAIN) {
                     if (!failure->message[0]) snprintf(failure->message, sizeof(failure->message), "io_uring bounce wait: %s", strerror(-status));
                     ring->poisoned = true;
+                    break;
                 }
                 continue;
             }
@@ -314,7 +318,7 @@ static bool bounce_execute(bounce_ring_t *ring, read_job_t *jobs, size_t count,
     pthread_mutex_unlock(&ring->mutex);
     if (!cuda_ok(cudaStreamSynchronize(ring->stream), "complete checkpoint metadata copies", failure))
         ring->poisoned = true;
-    if (ring->poisoned) {
+    if (ring->poisoned && ring->ring_ready) {
         /* Drain submitted reads above; never submit SQEs left by a failed submit. */
         io_uring_queue_exit(&ring->ring);
         ring->ring_ready = false;
