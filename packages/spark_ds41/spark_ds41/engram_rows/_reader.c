@@ -1043,6 +1043,10 @@ static bool pwrite_exact(int fd, const char *buf, size_t len, off_t offset, fail
             system_error(failure, what);
             return false;
         }
+        if (n == 0) {
+            snprintf(failure->message, sizeof(failure->message), "%s: zero-progress write", what);
+            return false;
+        }
         done += (size_t)n;
     }
     return true;
@@ -1108,12 +1112,24 @@ static PyObject *py_pack_columns(PyObject *self, PyObject *args) {
     snprintf(tmp_path, tmp_len, "%s.tmp.%d", out_path, (int)getpid());
     failure_t failure = {{0}};
     Py_BEGIN_ALLOW_THREADS
-    int w_fd = open(w_path, O_RDONLY | O_CLOEXEC);
-    int s_fd = open(s_path, O_RDONLY | O_CLOEXEC);
-    int out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (w_fd < 0) system_error(&failure, "open weight source");
-    else if (s_fd < 0) system_error(&failure, "open scale source");
-    else if (out_fd < 0) system_error(&failure, "open packed output");
+    int w_fd = -1, s_fd = -1, out_fd = -1;
+    bool created_tmp = false;
+    w_fd = open(w_path, O_RDONLY | O_CLOEXEC);
+    if (w_fd < 0) {
+        system_error(&failure, "open weight source");
+    } else {
+        s_fd = open(s_path, O_RDONLY | O_CLOEXEC);
+        if (s_fd < 0) {
+            system_error(&failure, "open scale source");
+        } else {
+            out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (out_fd < 0) {
+                system_error(&failure, "open packed output");
+            } else {
+                created_tmp = true;
+            }
+        }
+    }
     off_t out_off = 0;
     size_t buffered_rows = 0;
     for (size_t c = 0; c < num_cols && !failure.message[0]; c++) {
@@ -1173,11 +1189,13 @@ static PyObject *py_pack_columns(PyObject *self, PyObject *args) {
     }
     if (w_fd >= 0) close(w_fd);
     if (s_fd >= 0) close(s_fd);
-    if (out_fd >= 0) close(out_fd);
+    if (out_fd >= 0 && close(out_fd) != 0 && !failure.message[0]) {
+        system_error(&failure, "close packed output");
+    }
     if (!failure.message[0]) {
         if (rename(tmp_path, out_path) != 0) system_error(&failure, "rename packed output");
     }
-    if (failure.message[0]) unlink(tmp_path);
+    if (failure.message[0] && created_tmp) unlink(tmp_path);
     Py_END_ALLOW_THREADS
     free(col_starts);
     free(col_rows);

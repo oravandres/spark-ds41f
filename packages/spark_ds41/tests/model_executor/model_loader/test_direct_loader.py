@@ -711,6 +711,95 @@ def test_prebuilt_native_helpers_resolve_without_compiler(tmp_path, monkeypatch)
         assert mod._build() == expected
 
 
+def test_native_prebuild_publishes_atomically_and_preserves_existing_on_failure(
+    tmp_path, monkeypatch
+):
+    import shutil
+    import sysconfig
+    from pathlib import Path
+    from spark_ds41.direct_io import _native as direct_native
+    from spark_ds41.engram_rows import _native as engram_native
+    from spark_ds41.expert_slots import _native as expert_native
+
+    ext = sysconfig.get_config_var("EXT_SUFFIX")
+    prebuilt_root = tmp_path / "native"
+
+    for kind, mod in (
+        ("direct_io", direct_native),
+        ("engram_rows", engram_native),
+        ("expert_slots", expert_native),
+    ):
+        built = tmp_path / f"{kind}_built{ext}"
+        built.write_bytes(b"\x7fELFnew")
+        built.chmod(0o755)
+        monkeypatch.setattr(mod, "_build", lambda *, ignore_prebuilt=True, b=built: b)
+
+        dest = prebuilt_root / kind / mod._source_digest() / built.name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"\x7fELFold")
+
+        replace_calls: list[tuple[Path, Path]] = []
+        real_replace = os.replace
+
+        def recording_replace(src, dst):
+            replace_calls.append((Path(src), Path(dst)))
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", recording_replace)
+        published = mod.prebuild(prebuilt_root)
+        assert published == dest
+        assert len(replace_calls) == 1
+        src_path, dst_path = replace_calls[0]
+        assert dst_path == dest
+        assert src_path.parent == dest.parent and src_path != dest
+        assert dest.read_bytes() == b"\x7fELFnew"
+        assert list(dest.parent.iterdir()) == [dest]
+        monkeypatch.setattr(os, "replace", real_replace)
+
+        # A failed copy must leave the prior prebuilt binary intact and remove the temp file.
+        dest.write_bytes(b"\x7fELFold")
+
+        def failing_copy2(src, dst, *args, **kwargs):
+            Path(dst).write_bytes(b"\x7fEL")
+            raise OSError("simulated disk full")
+
+        monkeypatch.setattr(shutil, "copy2", failing_copy2)
+        with pytest.raises(OSError, match="simulated disk full"):
+            mod.prebuild(prebuilt_root)
+        assert dest.read_bytes() == b"\x7fELFold"
+        assert list(dest.parent.iterdir()) == [dest]
+        monkeypatch.undo()
+
+
+def test_native_source_digest_includes_abi_version_and_file_boundaries(
+    tmp_path, monkeypatch
+):
+    from spark_ds41.direct_io import _native as direct_native
+    from spark_ds41.engram_rows import _native as engram_native
+    from spark_ds41.expert_slots import _native as expert_native
+
+    dir_a = tmp_path / "split_a"
+    dir_b = tmp_path / "split_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "a.h").write_bytes(b"ab")
+    (dir_a / "b.c").write_bytes(b"c")
+    (dir_b / "a.h").write_bytes(b"a")
+    (dir_b / "b.c").write_bytes(b"bc")
+
+    for mod in (direct_native, engram_native, expert_native):
+        monkeypatch.setattr(mod, "_SOURCE", dir_a / "b.c")
+        digest_a = mod._source_digest()
+        monkeypatch.setattr(mod, "_SOURCE", dir_b / "b.c")
+        digest_b = mod._source_digest()
+        assert digest_a != digest_b
+
+        monkeypatch.setattr(mod, "_SOURCE", dir_a / "b.c")
+        monkeypatch.setattr(mod, "ABI_VERSION", mod.ABI_VERSION + 1)
+        digest_abi = mod._source_digest()
+        assert digest_abi != digest_a
+
+
 
 def test_select_buddy_sponge_target_covers_both_4k_and_64k_kernels():
     buddy_4k = (

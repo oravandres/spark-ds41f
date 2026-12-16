@@ -36,8 +36,13 @@ def _pkg_config(*args: str) -> str:
 
 
 def _source_digest() -> str:
-    sources = sorted(_SOURCE.parent.glob("*.[ch]"))
-    return hashlib.sha256(b"".join(p.read_bytes() for p in sources)).hexdigest()[:24]
+    hasher = hashlib.sha256()
+    hasher.update(f"abi={ABI_VERSION}\0".encode())
+    for path in sorted(_SOURCE.parent.glob("*.[ch]")):
+        data = path.read_bytes()
+        hasher.update(f"{path.name}\0{len(data)}\0".encode())
+        hasher.update(data)
+    return hasher.hexdigest()[:24]
 
 
 def _prebuilt_target() -> Path | None:
@@ -69,7 +74,17 @@ def prebuild(root: Path | str | None = None) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / built.name
     if built.resolve() != dest.resolve():
-        shutil.copy2(built, dest)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=dest_dir, prefix=f".{dest.name}.tmp.", suffix=".part"
+        )
+        os.close(fd)
+        tmp = Path(tmp_name)
+        try:
+            shutil.copy2(built, tmp)
+            os.replace(tmp, dest)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     return dest
 
 
@@ -120,9 +135,8 @@ def _build(*, ignore_prebuilt: bool = False) -> Path:
         "ldflags": ldflags,
         "liburing": _pkg_config("--modversion"),
     }
-    sources = sorted(_SOURCE.parent.glob("*.[ch]"))
     digest = hashlib.sha256(
-        b"".join(p.read_bytes() for p in sources)
+        (_source_digest() + "\0").encode()
         + json.dumps(identity, sort_keys=True).encode()
     ).hexdigest()[:24]
     root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))

@@ -1469,3 +1469,63 @@ def test_engram_disk_rows_stage_bounds_and_idempotent_close():
         rows.close()
         assert rows._closed is True
         assert rows._reader is None
+
+
+def test_pack_engram_columns_preserves_open_errno_and_avoids_tmp_on_missing_source(
+    tmp_path,
+):
+    import errno
+    import re
+
+    existing_weights = tmp_path / "weights.bin"
+    existing_scales = tmp_path / "scales.bin"
+    not_a_dir = tmp_path / "regular-file"
+    existing_weights.write_bytes(b"\x00" * 256)
+    existing_scales.write_bytes(b"\x00" * 8)
+    not_a_dir.write_bytes(b"x")
+    missing_weights = tmp_path / "missing-weights.bin"
+    missing_scales = tmp_path / "missing-scales.bin"
+    starts = np.array([0], dtype=np.int64)
+    counts = np.array([1], dtype=np.int64)
+    enoent = re.escape(os.strerror(errno.ENOENT))
+
+    # Output path under a regular file would fail with ENOTDIR if opened eagerly;
+    # the earlier missing-source ENOENT must be reported instead.
+    with pytest.raises(RuntimeError, match=rf"open weight source:.*{enoent}"):
+        pack_engram_columns(
+            str(missing_weights),
+            0,
+            str(existing_scales),
+            0,
+            str(not_a_dir / "packed.bin"),
+            starts,
+            counts,
+        )
+
+    with pytest.raises(RuntimeError, match=rf"open scale source:.*{enoent}"):
+        pack_engram_columns(
+            str(existing_weights),
+            0,
+            str(missing_scales),
+            0,
+            str(not_a_dir / "packed.bin"),
+            starts,
+            counts,
+        )
+
+    # Missing source must neither create nor unlink the temp output path.
+    out_path = tmp_path / "packed.bin"
+    sentinel = tmp_path / f"packed.bin.tmp.{os.getpid()}"
+    sentinel.write_bytes(b"keep")
+    with pytest.raises(RuntimeError, match=rf"open weight source:.*{enoent}"):
+        pack_engram_columns(
+            str(missing_weights),
+            0,
+            str(existing_scales),
+            0,
+            str(out_path),
+            starts,
+            counts,
+        )
+    assert sentinel.read_bytes() == b"keep"
+    assert not out_path.exists()
