@@ -34,8 +34,9 @@ float32, bfloat16 or float16 input, ``largest=True, sorted=True``:
 
 Above 32, PyTorch sorts with another algorithm (``WarpMergeSort`` up to 128, a block
 radix sort up to 4096, a segmented sort beyond), each with its own tie order, and a
-full-vocabulary request (``prompt_logprobs=-1``) is a sort of the whole row:
-``compute_topk_scores`` keeps ``torch.topk`` there.
+full-vocabulary request (``prompt_logprobs=-1``) would sort the whole row: Spark's
+TileLang logprobs path refuses ``--max-logprobs`` and per-request counts outside
+``0..TOPK_IDS_MAX`` rather than falling back to ``torch.topk``.
 
 The kernel, a block of 512 threads a row:
 
@@ -72,7 +73,7 @@ from spark_ds41.sampling.tilelang_sampling import (
 )
 
 # The largest k the kernel serves: PyTorch's bitonic sort of 32 slots.
-TOPK_IDS_MAX = 32
+from spark_ds41.sampling.limits import TOPK_IDS_MAX
 _THREADS = 512
 _WARPS = _THREADS // 32
 # Elements a thread loads per tile, and a tile's columns.

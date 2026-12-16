@@ -9,7 +9,7 @@ time); heavy ties (bf16-rounded logits, a few distinct values, equal rows, tie
 groups straddling the k-th place, ascending rows), NaN of any sign and payload,
 infinities, zeros of both signs and subnormals. Then the fast path's ``[sampled,
 ids]`` rows and the custom-ids path's int32 ids, the call sites (TileLang up to
-``TOPK_IDS_MAX``, torch.topk above), a CUDA graph replay and the runner's
+``TOPK_IDS_MAX``, refused above), a CUDA graph replay and the runner's
 declarations.
 
 ``_model`` is PyTorch's algorithm as read from its sources (see
@@ -587,3 +587,61 @@ def test_runner_declares_the_launched_calls():
         for layout in ("aligned", "odd_stride"):
             logits = _logits(values, dtype, layout)
             _check(logits, 20, f"declared {dtype} {layout}")
+
+
+def test_spark_worker_validates_max_logprobs_before_model_load(monkeypatch):
+    """Spark generation workers refuse --max-logprobs outside 0..32 during __init__
+    (before weight loading on every rank) while leaving other backends unchanged."""
+    from types import SimpleNamespace
+
+    from spark_ds41.sampling.limits import (
+        TOPK_IDS_MAX,
+        validate_spark_max_logprobs,
+    )
+    from spark_ds41.worker.mixin import SparkWorkerMixin
+
+    assert TOPK_IDS_MAX == 32
+    super_calls: list[int] = []
+
+    class BaseWorker:
+        def __init__(self, vllm_config=None, **kwargs):
+            super_calls.append(vllm_config.model_config.max_logprobs)
+
+    class TestWorker(SparkWorkerMixin, BaseWorker):
+        def _configure_allocator_before_cuda_init(self) -> bool:
+            return False
+
+    def make_cfg(
+        max_logprobs: int,
+        *,
+        architecture: str = "DeepseekV41ForCausalLM",
+        runner_type: str = "generate",
+        watermark_config=None,
+    ):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                architecture=architecture,
+                runner_type=runner_type,
+                max_logprobs=max_logprobs,
+            ),
+            additional_config={},
+            watermark_config=watermark_config,
+        )
+
+    for bad in (-1, 33):
+        with pytest.raises(ValueError, match="outside the TileLang top-k logprobs' range 0..32"):
+            TestWorker(make_cfg(bad))
+    assert super_calls == []
+
+    for ok in (0, 20, 21, 32):
+        TestWorker(make_cfg(ok))
+    assert super_calls == [0, 20, 21, 32]
+
+    # Non-Spark architectures, pooling models, and watermarked configs are untouched.
+    for other_cfg in (
+        make_cfg(-1, architecture="LlamaForCausalLM"),
+        make_cfg(33, architecture="LlamaForCausalLM"),
+        make_cfg(-1, runner_type="pooling"),
+        make_cfg(33, watermark_config=object()),
+    ):
+        validate_spark_max_logprobs(other_cfg)

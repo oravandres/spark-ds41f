@@ -423,8 +423,10 @@ class SparkWorkerMixin:
         vllm_cfg = kwargs.get("vllm_config", args[0] if args else None)
         if vllm_cfg is not None:
             from spark_ds41.cluster_features import configure_cluster_features
+            from spark_ds41.sampling.limits import validate_spark_max_logprobs
             from spark_ds41.worker import display_carveout
 
+            validate_spark_max_logprobs(vllm_cfg)
             configure_cluster_features(vllm_cfg)
             display_carveout.configure_from_vllm_config(vllm_cfg)
         super().__init__(*args, **kwargs)
@@ -432,8 +434,10 @@ class SparkWorkerMixin:
             vllm_cfg = getattr(self, "vllm_config", None)
             if vllm_cfg is not None:
                 from spark_ds41.cluster_features import configure_cluster_features
+                from spark_ds41.sampling.limits import validate_spark_max_logprobs
                 from spark_ds41.worker import display_carveout
 
+                validate_spark_max_logprobs(vllm_cfg)
                 configure_cluster_features(vllm_cfg)
                 display_carveout.configure_from_vllm_config(vllm_cfg)
         if "vllm_config" in kwargs or args:
