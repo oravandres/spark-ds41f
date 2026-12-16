@@ -1998,6 +1998,108 @@ class WindowCloseConcurrencyTest(unittest.TestCase):
         self.assertTrue(observed.get("finished"))
         self.assertFalse(observed.get("alive"))
 
+    def test_delayed_window_open_preserves_newer_and_foreign_holds(self) -> None:
+        newer = lab.new_hold(0, "newer", at=1_000_050.0)
+        newer["window"] = "dgx1-newer"
+
+        def write_newer(_seconds: int = 30) -> bool:
+            lab.write_json_atomic(lab.HOLD, newer)
+            return True
+
+        with mock.patch.object(lab, "published_problems", return_value=[]), \
+                mock.patch.object(lab, "production_live", return_value=True), \
+                mock.patch.object(lab, "idle_for", side_effect=write_newer), \
+                mock.patch.object(lab.subprocess, "Popen") as popen, \
+                mock.patch.object(lab, "log"):
+            lab.window_open(30, "delayed")
+
+        self.assertEqual(lab.read_hold()["window"], "dgx1-newer")
+        popen.assert_not_called()
+
+        lab.HOLD.unlink()
+        foreign = {"holder": "other-agent", "since": "2026-12-16T00:00:00Z"}
+
+        def write_foreign(_seconds: int = 30) -> bool:
+            lab.write_json_atomic(lab.HOLD, foreign)
+            return True
+
+        with mock.patch.object(lab, "published_problems", return_value=[]), \
+                mock.patch.object(lab, "production_live", return_value=True), \
+                mock.patch.object(lab, "idle_for", side_effect=write_foreign), \
+                mock.patch.object(lab.subprocess, "Popen") as popen, \
+                mock.patch.object(lab, "log"), \
+                self.assertRaises(SystemExit):
+            lab.window_open(30, "delayed")
+
+        self.assertEqual(lab.read_hold(), foreign)
+        popen.assert_not_called()
+
+    def test_execute_interrupt_joins_heartbeat_and_preserves_newer_window(self) -> None:
+        self._write_hold(window="dgx1-old", heartbeat_at=1_000_000.0)
+        spawned: list[threading.Thread] = []
+        real_thread = threading.Thread
+
+        def capture_thread(*args, **kwargs):
+            thread = real_thread(*args, **kwargs)
+            spawned.append(thread)
+            return thread
+
+        def interrupt_and_replace_hold() -> bool:
+            self._write_hold(window="dgx1-new", heartbeat_at=1_000_010.0)
+            raise KeyboardInterrupt()
+
+        step = {"kind": "stop", "remove": False}
+        with mock.patch.object(lab, "plan", return_value=[step]), \
+                mock.patch.object(lab, "window_should_close", return_value=None), \
+                mock.patch.object(lab, "plan_problems", return_value=[]), \
+                mock.patch.object(lab, "container_running", side_effect=interrupt_and_replace_hold), \
+                mock.patch.object(lab, "restore_production") as restore, \
+                mock.patch.object(lab, "log"), \
+                mock.patch.object(lab.threading, "Thread", side_effect=capture_thread):
+            code = lab.execute({"run": "r", "jobs": []}, dry=False, keep_open=False)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(len(spawned), 1)
+        self.assertFalse(spawned[0].is_alive())
+        restore.assert_not_called()
+        self.assertEqual(lab.read_hold()["window"], "dgx1-new")
+
+    def test_stop_memory_samplers_reaps_every_process_on_read_error(self) -> None:
+        events: list[tuple[str, str]] = []
+
+        class FakeSampler:
+            def __init__(self, name: str, *, timeout: bool = False) -> None:
+                self.name = name
+                self.timeout = timeout
+                self.waits = 0
+
+            def terminate(self) -> None:
+                events.append((self.name, "terminate"))
+
+            def wait(self, timeout=None) -> int:
+                self.waits += 1
+                events.append((self.name, f"wait:{timeout}"))
+                if self.timeout and timeout is not None:
+                    raise subprocess.TimeoutExpired(["ssh"], timeout)
+                return 0
+
+            def kill(self) -> None:
+                events.append((self.name, "kill"))
+
+        missing = self.state / "missing.txt"
+        present = self.state / "dgx2.txt"
+        present.write_text("100.0 10485760 5242880 1048576\n", encoding="utf-8")
+        p1 = FakeSampler("dgx1")
+        p2 = FakeSampler("dgx2", timeout=True)
+
+        summary = lab.stop_memory_samplers([("dgx1", missing, p1), ("dgx2", present, p2)])
+
+        self.assertEqual(summary["dgx1"], {"samples": 0})
+        self.assertEqual(summary["dgx2"]["samples"], 1)
+        self.assertIn(("dgx2", "terminate"), events)
+        self.assertIn(("dgx2", "kill"), events)
+        self.assertEqual(p2.waits, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

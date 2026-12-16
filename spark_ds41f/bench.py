@@ -254,12 +254,24 @@ class MemoryWatch:
 
     def close(self) -> dict:
         for process in self.processes:
-            process.terminate()
+            try:
+                process.terminate()
+            except OSError:
+                pass
         for process in self.processes:
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                process.kill()
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=5)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            except OSError:
+                pass
         with self.lock:
             return {
                 name: {
@@ -1165,16 +1177,32 @@ def bench_suite(args: argparse.Namespace, cluster: dict, nodes: dict, config_nam
         output = ROOT / output
     output.mkdir(parents=True, exist_ok=True)
     conditions: dict = {"cooling": None, "fan_curve": []}
+    halt_lock = threading.Lock()
     halted: list[str] = []
     child: dict[str, subprocess.Popen] = {}
+    child_signaled = [False]
+
+    def _signal_child_locked() -> None:
+        process = child.get("process")
+        if process is None or child_signaled[0]:
+            return
+        if process.poll() is not None:
+            child_signaled[0] = True
+            return
+        child_signaled[0] = True
+        try:
+            process.send_signal(signal.SIGINT)
+        except OSError:
+            pass
 
     def halt(reason: str) -> None:
-        if halted:
-            return
-        halted.append(reason)
-        print(f"HALT: {reason}", flush=True)
-        if "process" in child and child["process"].poll() is None:
-            child["process"].send_signal(signal.SIGINT)
+        with halt_lock:
+            if halted:
+                _signal_child_locked()
+                return
+            halted.append(reason)
+            print(f"HALT: {reason}", flush=True)
+            _signal_child_locked()
 
     memory = MemoryWatch(nodes, float(cluster["host"]["memguard_gib"]) + 1, halt)
     code = SUITE_REFUSED
@@ -1217,12 +1245,30 @@ def bench_suite(args: argparse.Namespace, cluster: dict, nodes: dict, config_nam
         else:
             suite_env.pop("SPARK_BENCH_COOL", None)
         try:
-            child["process"] = subprocess.Popen(argv, cwd=ROOT, env=suite_env)
-            try:
-                returncode = child["process"].wait()
-            except KeyboardInterrupt:
-                halt("interrupted")
-                returncode = child["process"].wait()
+            with halt_lock:
+                already_halted = bool(halted)
+            if already_halted:
+                returncode = SUITE_FAILED
+            else:
+                process = subprocess.Popen(argv, cwd=ROOT, env=suite_env)
+                with halt_lock:
+                    child["process"] = process
+                    if halted:
+                        _signal_child_locked()
+                try:
+                    returncode = process.wait()
+                except KeyboardInterrupt:
+                    halt("interrupted")
+                    while True:
+                        try:
+                            returncode = process.wait()
+                            break
+                        except KeyboardInterrupt:
+                            if process.poll() is None:
+                                try:
+                                    process.terminate()
+                                except OSError:
+                                    pass
         finally:
             os.unlink(metadata)
         code = SUITE_FAILED if returncode or halted else 0

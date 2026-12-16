@@ -729,5 +729,142 @@ class BetweenBenchCoolingTest(unittest.TestCase):
         self.assertAlmostEqual(sp_floor["range_pct"], 0.4, delta=0.05)
 
 
+class SuiteHaltSerializationTest(unittest.TestCase):
+    def _suite_profile(self) -> tuple[dict, dict]:
+        cluster = spark.read_cluster("config/cluster.json", "tp4-ring")
+        cluster["environment"]["VLLM_SERVER_DEV_MODE"] = "1"
+        nodes = spark.read_json("config/examples/nodes-ring4.json")
+        return cluster, nodes
+
+    def test_suite_halt_before_launch_skips_popen_and_records_reason(self) -> None:
+        cluster, nodes = self._suite_profile()
+        spark.sonar.checkout()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "run"
+            halt_holder: list = []
+
+            class Watch:
+                def __init__(self, _nodes, _floor, halt):
+                    halt_holder.append(halt)
+                def wait_ready(self): pass
+                def thermal_summary(self): return {}
+                def close(self): return {}
+
+            def cool_and_halt(*_a, **_k):
+                halt_holder[0]("dgx1: MemAvailable fell below bench floor")
+                return []
+
+            options = spark.parser().parse_args([
+                "--cluster-config", "config/cluster.json", "bench",
+                "--suite", "release", "--compare", "none", "--output", str(out),
+            ])
+            with mock.patch.object(spark, "configuration", return_value=(cluster, nodes, {})), \
+                    mock.patch.object(spark, "bench_identity", return_value={"live_problems": [], "live_warnings": []}), \
+                    mock.patch.object(spark, "cool_nodes", side_effect=cool_and_halt), \
+                    mock.patch.object(spark, "start_fan_curve", return_value=[]), \
+                    mock.patch.object(spark, "stop_fan_curve", return_value=[]), \
+                    mock.patch.object(spark, "MemoryWatch", Watch), \
+                    mock.patch.object(spark.subprocess, "Popen") as popen, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code = options.func(options)
+
+            self.assertEqual(code, spark.SUITE_FAILED)
+            popen.assert_not_called()
+            conditions = json.loads((out / "conditions.json").read_text(encoding="utf-8"))
+            self.assertEqual(conditions["halted"], "dgx1: MemAvailable fell below bench floor")
+
+    def test_suite_concurrent_halt_and_interrupt_signals_child_once(self) -> None:
+        import signal
+        import threading
+
+        cluster, nodes = self._suite_profile()
+        spark.sonar.checkout()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "run"
+            halt_holder: list = []
+            signals: list[int] = []
+            waits = [0]
+
+            class Watch:
+                def __init__(self, _nodes, _floor, halt):
+                    halt_holder.append(halt)
+                def wait_ready(self): pass
+                def thermal_summary(self): return {}
+                def close(self): return {}
+
+            class Child:
+                def __init__(self, argv, cwd, env):
+                    self.done = False
+                    # Simulate a memory/thermal halt arriving while Popen is launching,
+                    # before bench_suite records child["process"].
+                    halt_holder[0]("dgx1: low mem")
+                def poll(self):
+                    return 0 if self.done else None
+                def send_signal(self, sig):
+                    signals.append(sig)
+                def wait(self):
+                    waits[0] += 1
+                    if waits[0] == 1:
+                        # A concurrent second halt plus Ctrl-C must not double-signal.
+                        t = threading.Thread(target=lambda: halt_holder[0]("dgx2: low mem"))
+                        t.start()
+                        t.join(timeout=5)
+                        raise KeyboardInterrupt()
+                    self.done = True
+                    return -signal.SIGINT
+
+            options = spark.parser().parse_args([
+                "--cluster-config", "config/cluster.json", "bench",
+                "--suite", "release", "--compare", "none", "--output", str(out),
+            ])
+            with mock.patch.object(spark, "configuration", return_value=(cluster, nodes, {})), \
+                    mock.patch.object(spark, "bench_identity", return_value={"live_problems": [], "live_warnings": []}), \
+                    mock.patch.object(spark, "cool_nodes", return_value=[]), \
+                    mock.patch.object(spark, "start_fan_curve", return_value=[]), \
+                    mock.patch.object(spark, "stop_fan_curve", return_value=[]), \
+                    mock.patch.object(spark, "MemoryWatch", Watch), \
+                    mock.patch.object(spark.subprocess, "Popen", Child), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code = options.func(options)
+
+            self.assertEqual(code, spark.SUITE_FAILED)
+            self.assertEqual(signals, [signal.SIGINT])
+            conditions = json.loads((out / "conditions.json").read_text(encoding="utf-8"))
+            self.assertEqual(conditions["halted"], "dgx1: low mem")
+
+    def test_memory_watch_close_waits_after_kill_and_continues_after_oserror(self) -> None:
+        import threading
+
+        watch = object.__new__(spark.MemoryWatch)
+        watch.lock = threading.Lock()
+        watch.state = {}
+
+        class DeadProc:
+            def terminate(self):
+                raise ProcessLookupError("already gone")
+            def wait(self, timeout=None):
+                return 0
+
+        class StuckProc:
+            def __init__(self):
+                self.killed = False
+                self.waits = 0
+            def terminate(self):
+                pass
+            def wait(self, timeout=None):
+                self.waits += 1
+                if not self.killed:
+                    raise subprocess.TimeoutExpired(["ssh"], timeout)
+                return -9
+            def kill(self):
+                self.killed = True
+
+        stuck = StuckProc()
+        watch.processes = [DeadProc(), stuck]
+        self.assertEqual(watch.close(), {})
+        self.assertTrue(stuck.killed)
+        self.assertEqual(stuck.waits, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

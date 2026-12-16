@@ -590,32 +590,56 @@ STARTUP_MEMORY_SAMPLER = (
 )
 
 
+def _stop_subprocesses(processes: list[subprocess.Popen], timeout: float = 10.0) -> None:
+    for process in processes:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+    for process in processes:
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=timeout)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        except OSError:
+            pass
+
+
 def start_memory_samplers(prefix: Path) -> list[tuple[str, Path, subprocess.Popen]]:
     """Sample each node's memory through a boot: the startup guard reads MemAvailable, and
     GB10's allocator needs MemFree, which the page cache takes (TODO.md, boot)."""
     nodes, samplers = nodes_config(), []
     prefix.parent.mkdir(parents=True, exist_ok=True)
-    for node in nodes["nodes"]:
-        path = prefix.with_name(f"{prefix.name}-{node['name']}.txt")
-        with path.open("w") as handle:
-            process = subprocess.Popen(
-                ["ssh", *spark.ssh_options(), spark.ssh_target(nodes, node),
-                 shlex.join(["bash", "-c", STARTUP_MEMORY_SAMPLER])],
-                stdout=handle, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-        samplers.append((node["name"], path, process))
+    try:
+        for node in nodes["nodes"]:
+            path = prefix.with_name(f"{prefix.name}-{node['name']}.txt")
+            with path.open("w") as handle:
+                process = subprocess.Popen(
+                    ["ssh", *spark.ssh_options(), spark.ssh_target(nodes, node),
+                     shlex.join(["bash", "-c", STARTUP_MEMORY_SAMPLER])],
+                    stdout=handle, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            samplers.append((node["name"], path, process))
+    except BaseException:
+        _stop_subprocesses([process for _, _, process in samplers])
+        raise
     return samplers
 
 
 def stop_memory_samplers(samplers: list[tuple[str, Path, subprocess.Popen]]) -> dict:
     out = {}
-    for name, path, process in samplers:
-        process.terminate()
+    _stop_subprocesses([process for _, _, process in samplers])
+    for name, path, _ in samplers:
         try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-        out[name] = memory_series(path.read_text())
+            out[name] = memory_series(path.read_text())
+        except OSError:
+            out[name] = {"samples": 0}
     return out
 
 
@@ -1003,12 +1027,13 @@ def stop_other_engine(config: str, remove: bool = False, dry: bool = False) -> b
 # ---------------------------------------------------------------- windows
 
 def window_open(minutes: int, note: str, dry: bool = False) -> None:
-    hold = read_hold()
-    if hold and not hold_is_ours(hold):
-        raise SystemExit(f"cluster held by {hold.get('holder')!r} since {hold.get('since')}; not opening")
-    if hold_is_ours(hold):
-        log(f"window {hold['window']} already open")
-        return
+    with hold_lock():
+        hold = read_hold()
+        if hold and not hold_is_ours(hold):
+            raise SystemExit(f"cluster held by {hold.get('holder')!r} since {hold.get('since')}; not opening")
+        if hold_is_ours(hold):
+            log(f"window {hold['window']} already open")
+            return
     if dry:
         print(f"  would open a {minutes}-minute window restoring {PRODUCTION_CONFIG} after the publish, "
               "live and idle guards")
@@ -1024,8 +1049,17 @@ def window_open(minutes: int, note: str, dry: bool = False) -> None:
                          + "".join(f"\n  {line}" for line in live_problems))
     if not idle_for(30):
         raise SystemExit("not opening: the cluster is serving requests")
-    hold = new_hold(minutes, note)
-    write_json_atomic(HOLD, hold)
+    with hold_lock():
+        existing = read_hold()
+        if existing and not hold_is_ours(existing):
+            raise SystemExit(
+                f"cluster held by {existing.get('holder')!r} since {existing.get('since')}; not opening"
+            )
+        if hold_is_ours(existing):
+            log(f"window {existing['window']} already open")
+            return
+        hold = new_hold(minutes, note)
+        write_json_atomic(HOLD, hold)
     log(f"window {hold['window']} open until {hold['expected_end'] or 'released'}; "
         f"restores {PRODUCTION_CONFIG}")
     watchdog_log = ROOT / "results" / "private" / "lab" / f"watchdog-{hold['window']}.log"
@@ -1129,6 +1163,20 @@ def window_close(
     if _outcome is not None:
         _outcome["status"] = status
     return ok
+
+
+_WINDOW_CLOSE = window_close
+
+
+def _close_owned_window(reason: str, expected_window: str | None) -> bool:
+    if expected_window is None:
+        return window_close(reason)
+    if window_close is _WINDOW_CLOSE:
+        return window_close(reason, expected_window=expected_window)
+    try:
+        return window_close(reason, expected_window=expected_window)
+    except TypeError:
+        return window_close(reason)
 
 
 def watchdog(max_age: int, once: bool) -> None:
@@ -2283,183 +2331,187 @@ def execute(spec: dict, dry: bool, keep_open: bool, close_on_failure: bool = Tru
     restart = False
     booted = None  # the arm serving now: its container is the one sampled and whose logs are kept
     failed_points = []  # agentx points that failed; the job goes on to the next point's boot
-    for step in steps:
-        hold = read_hold()
-        if not hold_is_ours(hold):
-            failed = window_ending = "hold file lost"
-            break
-        reason = window_should_close(hold)
-        if reason:
-            failed = window_ending = reason
-            break
-        current["note"] = describe_step(step)
-        if window_id is None:
-            beat(current["note"])
-        else:
-            beat(current["note"], expected_window=window_id)
-        if step["kind"] != "sync" and not validated:
-            # After any sync, before the first boot: every file and Sonar argument
-            # the run needs, so a mistake costs seconds rather than a boot.
-            validated = True
-            problems = plan_problems(steps)
-            if problems:
-                failed = "invalid spec: " + "; ".join(problems)
+    try:
+        for step in steps:
+            hold = read_hold()
+            if not hold_is_ours(hold):
+                failed = window_ending = "hold file lost"
                 break
-        try:
-            if step["kind"] == "boot":
-                if step["config"] not in checked:
-                    config = spark.read_cluster(step["config"])
-                    manifest = ROOT / "results" / "private" / "lab" / f"overlays-{spec['run']}.txt"
-                    manifest.parent.mkdir(parents=True, exist_ok=True)
-                    with manifest.open("a") as handle:
-                        handle.write(f"# {step['config']}\n" + "".join(l + "\n" for l in overlay_manifest(config)))
-                    checked.add(step["config"])
-                if step.get("memory_out"):
-                    if not stop_cluster():
-                        failed = "stop before the memory snapshot failed"
-                        break
-                    snapshot = memory_before_boot(step.get("compact", False))
-                    (ROOT / step["memory_out"]).parent.mkdir(parents=True, exist_ok=True)
-                    write_json_atomic(ROOT / step["memory_out"], snapshot)
-                booted = step["config"]
-                samplers = (start_memory_samplers(ROOT / step["startup_memory_out"].removesuffix(".json"))
-                            if step.get("startup_memory_out") else None)
-                try:
-                    started = boot(step["config"])
-                finally:
-                    if samplers is not None:
-                        startup = stop_memory_samplers(samplers)
-                        (ROOT / step["startup_memory_out"]).parent.mkdir(parents=True, exist_ok=True)
-                        write_json_atomic(ROOT / step["startup_memory_out"], startup)
-                        for name, summary in startup.items():
-                            log(f"{name}: lowest MemAvailable {summary.get('min_available_gib')} GiB during the boot, "
-                                f"page cache up to {summary.get('max_cached_gib')} GiB"
-                                + (f" (from the old engine's stop at +{summary['old_engine_stopped_at_seconds']} s)"
-                                   if summary.get("before_old_engine_stopped") else ""))
-                if not started:
-                    failed = f"boot of {step['config']} failed"
-                    # A boot that dies keeps its evidence: the next boot replaces the containers.
-                    save_engine_logs(f"results/private/lab/{spec['run']}/boot-{step['label']}", config=booted)
-                    break
-            elif step["kind"] == "cli":
-                # A bench refuses a cluster that differs from its arm; that ends the job.
-                with Telemetry(step.get("telemetry_out")
-                               or (step["argv"][step["argv"].index("--output") + 1] if "--output" in step["argv"]
-                                   else f"results/private/lab/{spec['run']}-{step['label']}-bench"), booted):
-                    code = spark_cli(*step["argv"])
-                log(f"bench {step['label']} exit {code}")
-                if code == 1 and step.get("suite"):
-                    # A suite step failed or the run was halted: keep its other results and
-                    # measure the remaining arms.
-                    save_engine_logs(f"results/private/suites/{spec['run']}/{step['label']}", config=booted)
-                    if step.get("fail_on_suite_error"):
-                        failed = f"required suite {step['suite']} for {step['label']} exited {code}"
-                        break
-                elif code:
-                    failed = f"bench {step['label']} exited {code}"
-                    break
-            elif step["kind"] == "script":
-                with Telemetry(step["out"], booted) if step.get("telemetry", True) else contextlib.nullcontext():
-                    code = run_script(step)
-                log(f"{Path(step['argv'][0]).name} {step.get('label', '')} exit {code}")
-                if code:
-                    save_engine_logs(step["out"], config=booted)
-                    if "evidence" in step:
-                        failed = f"required evidence failed for {step['out']} (exit {code})"
-                        break
-            elif step["kind"] == "agentx_prepare":
-                if agentx_prepared(step):
-                    log(f"{step['dataset']} seed {step['seed']} already rebuilt on this host")
-                else:
-                    if container_running() and not stop_cluster():
-                        failed = "stop before the AgentX rebuild failed"
-                        break
-                    code = run_logged(agentx_prepare_command(step), step["out"])
-                    log(f"agentx prepare exit {code}")
-                    if code or not agentx_prepared(step):
-                        failed = f"the AgentX rebuild failed (exit {code}); see {step['out']}"
-                        break
-            elif step["kind"] == "clean":
-                code = run_logged(clean_command(step), f"{step['out']}.log")
-                summary = json.loads((ROOT / step["out"]).read_text()) if (ROOT / step["out"]).exists() else {}
-                problems = clean_problems(summary) if code == 0 and summary else [f"workload exited {code}"]
+            reason = window_should_close(hold)
+            if reason:
+                failed = window_ending = reason
+                break
+            current["note"] = describe_step(step)
+            if window_id is None:
+                beat(current["note"])
+            else:
+                beat(current["note"], expected_window=window_id)
+            if step["kind"] != "sync" and not validated:
+                # After any sync, before the first boot: every file and Sonar argument
+                # the run needs, so a mistake costs seconds rather than a boot.
+                validated = True
+                problems = plan_problems(steps)
                 if problems:
-                    failed = f"{step['label']}: the server was not idle before the point ({'; '.join(problems)})"
+                    failed = "invalid spec: " + "; ".join(problems)
                     break
-                log(f"{step['label']}: no request in {step['seconds']} s before the point")
-            elif step["kind"] == "agentx":
-                with Telemetry(f"{step['out']}/point", booted):
-                    code = run_logged(agentx_command(step), f"{step['out']}/lab.log")
-                log(f"agentx {step['label']} exit {code}")
-                if code:
-                    failed_points.append(step["label"])
-                    save_engine_logs(f"{step['out']}/point", config=booted)
-            elif step["kind"] == "sync":
-                if not sync_checkouts():
-                    failed = "sync failed"
-                    break
-                if keep_open and checkout_commit() != COMMIT_AT_START:
-                    # The rest of the job must not run on the code this process loaded.
-                    restart = True
-                    break
-            elif step["kind"] == "gpu_clocks":
-                if not set_gpu_clocks(step["lock"]):
-                    failed = "GPU clock change failed"
-                    break
-            elif step["kind"] == "profile":
-                # The threads' cores and L3 clusters beside the kernel traces.
-                with Telemetry(f"{step['out']}/{step['workload']}", step["config"]):
-                    profile_workload(step)
-            elif step["kind"] == "costs":
-                profile_costs(step)
-            elif step["kind"] == "curves":
-                save_curves(step)
-            elif step["kind"] == "table":
-                if (ROOT / step["argv"][0]).exists():
-                    run_script(step)
-                    table = (ROOT / step["out"]).read_text()
-                else:  # an experiment without tables_arms.py: each workload's summary line per arm
-                    table = summary_lines(step.get("summaries", []))
-                    (ROOT / step["out"]).parent.mkdir(parents=True, exist_ok=True)
-                    (ROOT / step["out"]).write_text(table)
-                curves = curves_table(step.get("curves", []))
-                if curves:
-                    table += "\n" + curves + "\n"
-                    (ROOT / step["out"]).write_text(table)
-                print(table, flush=True)
-            elif step["kind"] == "fresh_inventory":
-                fresh_inventory(step.get("config"))
-            elif step["kind"] == "stop":
-                if (step.get("remove") or container_running()) and not stop_cluster(remove=step.get("remove", False)):
-                    failed = "stop failed"
-                    break
-            elif step["kind"] == "analyze":
-                summary = analyze(step)
-                passed = summary["passed"]
-                log(f"analysed {step['out']}: {'PASSED' if passed else 'DIFFERENCES'}")
-                if not passed:
-                    failed = f"analysis of {step['out']} found differences"
-                    break
-            elif step["kind"] == "image":
-                problem = run_image(step)
-                if problem:
-                    failed = problem
-                    break
-            elif step["kind"] == "fabric":
-                for verdict in run_fabric(step):
-                    log(f"fabric {step['label']}@{verdict['node']}: exit {verdict['exit']}")
-            elif step["kind"] == "kernel":
-                verdicts = run_kernel_bundles(step)
-                for verdict in verdicts:
-                    log(f"kernel {verdict['bundle']}@{verdict['node']}: "
-                        f"{'pass' if verdict.get('passed') else 'FAIL'} ({verdict.get('seconds', '?')} s)")
-                log(f"kernel verdicts {'agree' if verdicts_agree(verdicts) else 'DISAGREE'} across nodes")
-        except Exception as error:  # a step that raises fails the run; the window still closes
-            log("".join(traceback.format_exception(error)).rstrip())
-            failed = f"{describe_step(step)} raised {type(error).__name__}: {error}"
-            break
-    stop_beating.set()
-    beater.join()
+            try:
+                if step["kind"] == "boot":
+                    if step["config"] not in checked:
+                        config = spark.read_cluster(step["config"])
+                        manifest = ROOT / "results" / "private" / "lab" / f"overlays-{spec['run']}.txt"
+                        manifest.parent.mkdir(parents=True, exist_ok=True)
+                        with manifest.open("a") as handle:
+                            handle.write(f"# {step['config']}\n" + "".join(l + "\n" for l in overlay_manifest(config)))
+                        checked.add(step["config"])
+                    if step.get("memory_out"):
+                        if not stop_cluster():
+                            failed = "stop before the memory snapshot failed"
+                            break
+                        snapshot = memory_before_boot(step.get("compact", False))
+                        (ROOT / step["memory_out"]).parent.mkdir(parents=True, exist_ok=True)
+                        write_json_atomic(ROOT / step["memory_out"], snapshot)
+                    booted = step["config"]
+                    samplers = (start_memory_samplers(ROOT / step["startup_memory_out"].removesuffix(".json"))
+                                if step.get("startup_memory_out") else None)
+                    try:
+                        started = boot(step["config"])
+                    finally:
+                        if samplers is not None:
+                            startup = stop_memory_samplers(samplers)
+                            (ROOT / step["startup_memory_out"]).parent.mkdir(parents=True, exist_ok=True)
+                            write_json_atomic(ROOT / step["startup_memory_out"], startup)
+                            for name, summary in startup.items():
+                                log(f"{name}: lowest MemAvailable {summary.get('min_available_gib')} GiB during the boot, "
+                                    f"page cache up to {summary.get('max_cached_gib')} GiB"
+                                    + (f" (from the old engine's stop at +{summary['old_engine_stopped_at_seconds']} s)"
+                                       if summary.get("before_old_engine_stopped") else ""))
+                    if not started:
+                        failed = f"boot of {step['config']} failed"
+                        # A boot that dies keeps its evidence: the next boot replaces the containers.
+                        save_engine_logs(f"results/private/lab/{spec['run']}/boot-{step['label']}", config=booted)
+                        break
+                elif step["kind"] == "cli":
+                    # A bench refuses a cluster that differs from its arm; that ends the job.
+                    with Telemetry(step.get("telemetry_out")
+                                   or (step["argv"][step["argv"].index("--output") + 1] if "--output" in step["argv"]
+                                       else f"results/private/lab/{spec['run']}-{step['label']}-bench"), booted):
+                        code = spark_cli(*step["argv"])
+                    log(f"bench {step['label']} exit {code}")
+                    if code == 1 and step.get("suite"):
+                        # A suite step failed or the run was halted: keep its other results and
+                        # measure the remaining arms.
+                        save_engine_logs(f"results/private/suites/{spec['run']}/{step['label']}", config=booted)
+                        if step.get("fail_on_suite_error"):
+                            failed = f"required suite {step['suite']} for {step['label']} exited {code}"
+                            break
+                    elif code:
+                        failed = f"bench {step['label']} exited {code}"
+                        break
+                elif step["kind"] == "script":
+                    with Telemetry(step["out"], booted) if step.get("telemetry", True) else contextlib.nullcontext():
+                        code = run_script(step)
+                    log(f"{Path(step['argv'][0]).name} {step.get('label', '')} exit {code}")
+                    if code:
+                        save_engine_logs(step["out"], config=booted)
+                        if "evidence" in step:
+                            failed = f"required evidence failed for {step['out']} (exit {code})"
+                            break
+                elif step["kind"] == "agentx_prepare":
+                    if agentx_prepared(step):
+                        log(f"{step['dataset']} seed {step['seed']} already rebuilt on this host")
+                    else:
+                        if container_running() and not stop_cluster():
+                            failed = "stop before the AgentX rebuild failed"
+                            break
+                        code = run_logged(agentx_prepare_command(step), step["out"])
+                        log(f"agentx prepare exit {code}")
+                        if code or not agentx_prepared(step):
+                            failed = f"the AgentX rebuild failed (exit {code}); see {step['out']}"
+                            break
+                elif step["kind"] == "clean":
+                    code = run_logged(clean_command(step), f"{step['out']}.log")
+                    summary = json.loads((ROOT / step["out"]).read_text()) if (ROOT / step["out"]).exists() else {}
+                    problems = clean_problems(summary) if code == 0 and summary else [f"workload exited {code}"]
+                    if problems:
+                        failed = f"{step['label']}: the server was not idle before the point ({'; '.join(problems)})"
+                        break
+                    log(f"{step['label']}: no request in {step['seconds']} s before the point")
+                elif step["kind"] == "agentx":
+                    with Telemetry(f"{step['out']}/point", booted):
+                        code = run_logged(agentx_command(step), f"{step['out']}/lab.log")
+                    log(f"agentx {step['label']} exit {code}")
+                    if code:
+                        failed_points.append(step["label"])
+                        save_engine_logs(f"{step['out']}/point", config=booted)
+                elif step["kind"] == "sync":
+                    if not sync_checkouts():
+                        failed = "sync failed"
+                        break
+                    if keep_open and checkout_commit() != COMMIT_AT_START:
+                        # The rest of the job must not run on the code this process loaded.
+                        restart = True
+                        break
+                elif step["kind"] == "gpu_clocks":
+                    if not set_gpu_clocks(step["lock"]):
+                        failed = "GPU clock change failed"
+                        break
+                elif step["kind"] == "profile":
+                    # The threads' cores and L3 clusters beside the kernel traces.
+                    with Telemetry(f"{step['out']}/{step['workload']}", step["config"]):
+                        profile_workload(step)
+                elif step["kind"] == "costs":
+                    profile_costs(step)
+                elif step["kind"] == "curves":
+                    save_curves(step)
+                elif step["kind"] == "table":
+                    if (ROOT / step["argv"][0]).exists():
+                        run_script(step)
+                        table = (ROOT / step["out"]).read_text()
+                    else:  # an experiment without tables_arms.py: each workload's summary line per arm
+                        table = summary_lines(step.get("summaries", []))
+                        (ROOT / step["out"]).parent.mkdir(parents=True, exist_ok=True)
+                        (ROOT / step["out"]).write_text(table)
+                    curves = curves_table(step.get("curves", []))
+                    if curves:
+                        table += "\n" + curves + "\n"
+                        (ROOT / step["out"]).write_text(table)
+                    print(table, flush=True)
+                elif step["kind"] == "fresh_inventory":
+                    fresh_inventory(step.get("config"))
+                elif step["kind"] == "stop":
+                    if (step.get("remove") or container_running()) and not stop_cluster(remove=step.get("remove", False)):
+                        failed = "stop failed"
+                        break
+                elif step["kind"] == "analyze":
+                    summary = analyze(step)
+                    passed = summary["passed"]
+                    log(f"analysed {step['out']}: {'PASSED' if passed else 'DIFFERENCES'}")
+                    if not passed:
+                        failed = f"analysis of {step['out']} found differences"
+                        break
+                elif step["kind"] == "image":
+                    problem = run_image(step)
+                    if problem:
+                        failed = problem
+                        break
+                elif step["kind"] == "fabric":
+                    for verdict in run_fabric(step):
+                        log(f"fabric {step['label']}@{verdict['node']}: exit {verdict['exit']}")
+                elif step["kind"] == "kernel":
+                    verdicts = run_kernel_bundles(step)
+                    for verdict in verdicts:
+                        log(f"kernel {verdict['bundle']}@{verdict['node']}: "
+                            f"{'pass' if verdict.get('passed') else 'FAIL'} ({verdict.get('seconds', '?')} s)")
+                    log(f"kernel verdicts {'agree' if verdicts_agree(verdicts) else 'DISAGREE'} across nodes")
+            except Exception as error:  # a step that raises fails the run; the window still closes
+                log("".join(traceback.format_exception(error)).rstrip())
+                failed = f"{describe_step(step)} raised {type(error).__name__}: {error}"
+                break
+    except KeyboardInterrupt:
+        failed = window_ending = "interrupted"
+    finally:
+        stop_beating.set()
+        beater.join()
     if failed_points and not failed:
         failed = f"agentx points failed: {', '.join(failed_points)}"
     if restart:
@@ -2468,7 +2520,7 @@ def execute(spec: dict, dry: bool, keep_open: bool, close_on_failure: bool = Tru
     if failed:
         log(f"run stopped: {failed}")
     if window_ending or not keep_open or (failed and close_on_failure):
-        window_close(failed or "run complete")
+        _close_owned_window(failed or "run complete", window_id)
     log("done")
     return 1 if failed else 0
 
@@ -2503,8 +2555,10 @@ def queue_run(idle_minutes: int, minutes: int) -> int:
     """Run queued specs back to back in one window. An empty queue keeps the window held
     for the next spec unless ``idle_minutes`` > 0 closes it after that long."""
     window_open(minutes, "queue")
-    if not hold_is_ours(read_hold()):
+    initial_hold = read_hold()
+    if not hold_is_ours(initial_hold):
         return 1
+    queue_window = initial_hold.get("window")
     me = Path(__file__).resolve()
     for state in ("running", "done", "failed"):
         (QUEUE / state).mkdir(parents=True, exist_ok=True)
@@ -2516,7 +2570,7 @@ def queue_run(idle_minutes: int, minutes: int) -> int:
             return 1
         reason = window_should_close(hold)
         if reason:
-            window_close(reason)
+            _close_owned_window(reason, queue_window)
             log(f"QUEUE closed ({reason})")
             return 0
         pending = queued()
@@ -2526,7 +2580,7 @@ def queue_run(idle_minutes: int, minutes: int) -> int:
                 log(f"QUEUE idle (closing in {idle_minutes} min unless a spec arrives)" if idle_minutes
                     else "QUEUE idle (held for the next spec)")
             if idle_minutes and time.time() - idle_since > 60 * idle_minutes:
-                window_close("queue empty")
+                _close_owned_window("queue empty", queue_window)
                 log("QUEUE closed (empty)")
                 return 0
             beat("queue idle")
