@@ -10,7 +10,7 @@
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://switchle.ss/">
   <meta property="og:site_name" content="switchless">
-  <meta property="og:image" content="https://switchle.ss/og.png?v=966a268bbf">
+  <meta property="og:image" content="https://switchle.ss/og.png?v=84b4cff848">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="2400">
   <meta property="og:image:height" content="1260">
@@ -18,7 +18,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="switchless* · DeepSeek V4.1 Flash on DGX Spark">
   <meta name="twitter:description" content="Native weights, a million tokens of context, correctness first, then speed. No switch required.*">
-  <meta name="twitter:image" content="https://switchle.ss/og.png?v=966a268bbf">
+  <meta name="twitter:image" content="https://switchle.ss/og.png?v=84b4cff848">
   <meta name="theme-color" content="#0f0d0b">
   <link rel="icon" type="image/png" href="logo.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -14072,21 +14072,57 @@ bin/spark --cluster-config config/cluster.json \
       "kv_cache_gib": "24.0 GiB",
       "kv_cache_memory_bytes": 25769803776,
       "kv_capacity": {
-        "contexts": 26.3901,
-        "every_sequence_tokens": 862464,
-        "full_contexts": 26,
+        "contexts": 29.3129,
+        "every_sequence_tokens": 959488,
+        "full_contexts": 29,
+        "limiting_stage": 0,
         "max_model_len": 1048576,
         "max_num_batched_tokens": 16384,
         "max_num_seqs": 32,
-        "pool_block_bytes": 227840,
-        "pool_blocks": 113104,
-        "prompt_blocks_in_flight": 3795,
-        "reported_contexts": 14.1966,
-        "reported_tokens": 14886172,
+        "pipeline_parallel_size": 2,
+        "pool_block_bytes": 202752,
+        "pool_blocks": 127100,
+        "prompt_blocks_in_flight": 5685,
+        "reported_contexts": 12.8553,
+        "reported_tokens": 13479721,
         "resident_blocks": 4142,
         "ring_groups": 1,
-        "vllm_capacity_contexts": 26.3779,
-        "vllm_capacity_tokens": 27659217,
+        "stages": [
+          {
+            "drafter_groups": 0,
+            "end_layer": 20,
+            "has_drafter": false,
+            "kv_source_layer_ids": [
+              2,
+              8,
+              14
+            ],
+            "pool_block_bytes": 202752,
+            "pool_blocks": 127100,
+            "ring_groups": 1,
+            "stage": 0,
+            "start_layer": 0,
+            "window_groups": 7,
+            "window_layers": 20
+          },
+          {
+            "drafter_groups": 3,
+            "end_layer": 40,
+            "has_drafter": true,
+            "kv_source_layer_ids": [
+              20
+            ],
+            "pool_block_bytes": 202752,
+            "pool_blocks": 127100,
+            "ring_groups": 0,
+            "stage": 1,
+            "start_layer": 20,
+            "window_groups": 8,
+            "window_layers": 23
+          }
+        ],
+        "vllm_capacity_contexts": 29.2932,
+        "vllm_capacity_tokens": 30716149,
         "window_groups": 15
       },
       "long_prefill_token_threshold": 16192,
@@ -14141,21 +14177,57 @@ bin/spark --cluster-config config/cluster.json \
       "kv_cache_gib": "24.0 GiB",
       "kv_cache_memory_bytes": 25769803776,
       "kv_capacity": {
-        "contexts": 26.3901,
-        "every_sequence_tokens": 862464,
-        "full_contexts": 26,
+        "contexts": 29.3129,
+        "every_sequence_tokens": 959488,
+        "full_contexts": 29,
+        "limiting_stage": 0,
         "max_model_len": 1048576,
         "max_num_batched_tokens": 16384,
         "max_num_seqs": 32,
-        "pool_block_bytes": 227840,
-        "pool_blocks": 113104,
-        "prompt_blocks_in_flight": 3795,
-        "reported_contexts": 14.1966,
-        "reported_tokens": 14886172,
+        "pipeline_parallel_size": 2,
+        "pool_block_bytes": 202752,
+        "pool_blocks": 127100,
+        "prompt_blocks_in_flight": 5685,
+        "reported_contexts": 12.8553,
+        "reported_tokens": 13479721,
         "resident_blocks": 4142,
         "ring_groups": 1,
-        "vllm_capacity_contexts": 26.3779,
-        "vllm_capacity_tokens": 27659217,
+        "stages": [
+          {
+            "drafter_groups": 0,
+            "end_layer": 20,
+            "has_drafter": false,
+            "kv_source_layer_ids": [
+              2,
+              8,
+              14
+            ],
+            "pool_block_bytes": 202752,
+            "pool_blocks": 127100,
+            "ring_groups": 1,
+            "stage": 0,
+            "start_layer": 0,
+            "window_groups": 7,
+            "window_layers": 20
+          },
+          {
+            "drafter_groups": 3,
+            "end_layer": 40,
+            "has_drafter": true,
+            "kv_source_layer_ids": [
+              20
+            ],
+            "pool_block_bytes": 202752,
+            "pool_blocks": 127100,
+            "ring_groups": 0,
+            "stage": 1,
+            "start_layer": 20,
+            "window_groups": 8,
+            "window_layers": 23
+          }
+        ],
+        "vllm_capacity_contexts": 29.2932,
+        "vllm_capacity_tokens": 30716149,
         "window_groups": 15
       },
       "long_prefill_token_threshold": 16192,
@@ -14210,21 +14282,57 @@ bin/spark --cluster-config config/cluster.json \
       "kv_cache_gib": "24.0 GiB",
       "kv_cache_memory_bytes": 25769803776,
       "kv_capacity": {
-        "contexts": 25.9266,
-        "every_sequence_tokens": 847104,
-        "full_contexts": 25,
+        "contexts": 28.6176,
+        "every_sequence_tokens": 936448,
+        "full_contexts": 28,
+        "limiting_stage": 0,
         "max_model_len": 1048576,
         "max_num_batched_tokens": 24576,
         "max_num_seqs": 32,
-        "pool_block_bytes": 227840,
-        "pool_blocks": 113104,
-        "prompt_blocks_in_flight": 5715,
-        "reported_contexts": 11.4397,
-        "reported_tokens": 11995361,
+        "pipeline_parallel_size": 2,
+        "pool_block_bytes": 202752,
+        "pool_blocks": 127100,
+        "prompt_blocks_in_flight": 8565,
+        "reported_contexts": 9.9554,
+        "reported_tokens": 10438944,
         "resident_blocks": 4142,
         "ring_groups": 1,
-        "vllm_capacity_contexts": 25.9144,
-        "vllm_capacity_tokens": 27173186,
+        "stages": [
+          {
+            "drafter_groups": 0,
+            "end_layer": 20,
+            "has_drafter": false,
+            "kv_source_layer_ids": [
+              2,
+              8,
+              14
+            ],
+            "pool_block_bytes": 202752,
+            "pool_blocks": 127100,
+            "ring_groups": 1,
+            "stage": 0,
+            "start_layer": 0,
+            "window_groups": 7,
+            "window_layers": 20
+          },
+          {
+            "drafter_groups": 3,
+            "end_layer": 40,
+            "has_drafter": true,
+            "kv_source_layer_ids": [
+              20
+            ],
+            "pool_block_bytes": 202752,
+            "pool_blocks": 127100,
+            "ring_groups": 0,
+            "stage": 1,
+            "start_layer": 20,
+            "window_groups": 8,
+            "window_layers": 23
+          }
+        ],
+        "vllm_capacity_contexts": 28.5979,
+        "vllm_capacity_tokens": 29987103,
         "window_groups": 15
       },
       "long_prefill_token_threshold": 24384,
@@ -14287,21 +14395,57 @@ bin/spark --cluster-config config/cluster.json \
       "kv_cache_gib": "36.0 GiB",
       "kv_cache_memory_bytes": 38654705664,
       "kv_capacity": {
-        "contexts": 39.1166,
+        "contexts": 43.2651,
         "every_sequence_tokens": 1048576,
-        "full_contexts": 39,
+        "full_contexts": 43,
+        "limiting_stage": 0,
         "max_model_len": 1048576,
         "max_num_batched_tokens": 32768,
         "max_num_seqs": 32,
-        "pool_block_bytes": 227840,
-        "pool_blocks": 169657,
-        "prompt_blocks_in_flight": 7635,
-        "reported_contexts": 14.3692,
-        "reported_tokens": 15067185,
+        "pipeline_parallel_size": 2,
+        "pool_block_bytes": 202752,
+        "pool_blocks": 190650,
+        "prompt_blocks_in_flight": 11445,
+        "reported_contexts": 12.1844,
+        "reported_tokens": 12776315,
         "resident_blocks": 4142,
         "ring_groups": 1,
-        "vllm_capacity_contexts": 39.1036,
-        "vllm_capacity_tokens": 41003047,
+        "stages": [
+          {
+            "drafter_groups": 0,
+            "end_layer": 20,
+            "has_drafter": false,
+            "kv_source_layer_ids": [
+              2,
+              8,
+              14
+            ],
+            "pool_block_bytes": 202752,
+            "pool_blocks": 190650,
+            "ring_groups": 1,
+            "stage": 0,
+            "start_layer": 0,
+            "window_groups": 7,
+            "window_layers": 20
+          },
+          {
+            "drafter_groups": 3,
+            "end_layer": 40,
+            "has_drafter": true,
+            "kv_source_layer_ids": [
+              20
+            ],
+            "pool_block_bytes": 202752,
+            "pool_blocks": 190650,
+            "ring_groups": 0,
+            "stage": 1,
+            "start_layer": 20,
+            "window_groups": 8,
+            "window_layers": 23
+          }
+        ],
+        "vllm_capacity_contexts": 43.2445,
+        "vllm_capacity_tokens": 45345178,
         "window_groups": 15
       },
       "long_prefill_token_threshold": 32576,

@@ -106,5 +106,71 @@ class CapacityTest(unittest.TestCase):
         self.assertEqual(rows_1120["tp4-ring"]["reported_tokens"], 10_234_243)
 
 
+class PipelineParallelCapacityTest(unittest.TestCase):
+    """Per-stage PP KV projection, limiting-stage selection, and TP-only invariance."""
+
+    def test_pp2_projection_matches_live_vllm_startup_figure(self):
+        # 2026-11-20 pp2-tp2-ring boot at 16.5 GiB KV (layers 0..19 | 20..39 + 3 drafter):
+        # each stage projects global groups onto its own layers -> 202,752 B/block,
+        # 87,381 blocks, 3 steps in flight -> 20,661,635 tokens (19.70x).
+        pp_16g = row("pp2-tp2-ring", RECIPE, kv_cache_memory_bytes=17_716_740_096)
+        self.assertEqual(pp_16g["pipeline_parallel_size"], 2)
+        self.assertEqual(pp_16g["pool_block_bytes"], 202_752)
+        self.assertEqual(pp_16g["pool_blocks"], 87_381)
+        self.assertEqual(pp_16g["vllm_capacity_tokens"], 20_661_635)
+        self.assertAlmostEqual(pp_16g["vllm_capacity_contexts"], 19.70, 2)
+        self.assertEqual(len(pp_16g["stages"]), 2)
+        s0, s1 = pp_16g["stages"]
+        self.assertEqual((s0["start_layer"], s0["end_layer"]), (0, 20))
+        self.assertEqual(s0["kv_source_layer_ids"], [2, 8, 14])
+        self.assertFalse(s0["has_drafter"])
+        self.assertEqual(s0["ring_groups"], 1)
+        self.assertEqual((s1["start_layer"], s1["end_layer"]), (20, 40))
+        self.assertEqual(s1["kv_source_layer_ids"], [20])
+        self.assertTrue(s1["has_drafter"])
+        self.assertEqual(s1["drafter_groups"], 3)
+        self.assertEqual(s1["ring_groups"], 0)
+
+    def test_pp2_custom_partition_picks_limiting_stage(self):
+        # Putting all four compressed sources [2, 8, 14, 20] on stage 0 (24,16)
+        # makes stage 0's 227,840 B compressed group wider than stage 1's 202,752 B
+        # window groups; stage 0 must limit cluster blocks without overstating admission.
+        cluster = copy.deepcopy(RECIPE)
+        cluster["shapes"]["pp2-tp2-ring"].setdefault("environment", {})[
+            "VLLM_PP_LAYER_PARTITION"
+        ] = "24,16"
+        res = kv_capacity.report(cluster, MODEL, ["pp2-tp2-ring"])["pp2-tp2-ring"]
+        self.assertEqual(res["limiting_stage"], 0)
+        self.assertEqual(res["pool_block_bytes"], 227_840)
+        self.assertEqual(res["stages"][0]["pool_block_bytes"], 227_840)
+        self.assertEqual(res["stages"][1]["pool_block_bytes"], 202_752)
+        self.assertEqual(res["pool_blocks"], res["stages"][0]["pool_blocks"])
+        self.assertLess(res["pool_blocks"], res["stages"][1]["pool_blocks"])
+
+    def test_pp3_default_partition_places_remainder_before_last_stage(self):
+        # 40 layers across PP=3 -> vLLM get_default_pp_partition gives [13, 14, 13].
+        self.assertEqual(kv_capacity.pp_partition(40, 3), [13, 14, 13])
+        self.assertEqual(
+            kv_capacity.pp_layer_ranges(40, 3), [(0, 13), (13, 27), (27, 40)]
+        )
+        stages = kv_capacity.stage_geometries(MODEL, block_size=256, drafts=5, pp_size=3)
+        self.assertEqual(len(stages), 3)
+        self.assertEqual([s.has_drafter for s in stages], [False, False, True])
+        self.assertEqual(stages[0].kv_source_layer_ids, (2, 8))
+        self.assertEqual(stages[1].kv_source_layer_ids, (14, 20))
+        self.assertEqual(stages[2].kv_source_layer_ids, ())
+        # Stage 1 holds both layer 14 (45,568 B) and layer 20 (91,136 B) = 136,704 B,
+        # while stage 2 holds 13 target + 3 drafter = 16 layers across 8 groups (2 each = 135,168 B).
+        self.assertEqual(stages[1].pool_block_bytes, 136_704)
+        self.assertEqual(stages[2].pool_block_bytes, 135_168)
+
+    def test_tp_only_shapes_unchanged(self):
+        tp4 = kv_capacity.report(RECIPE, MODEL, ["tp4-ring"])["tp4-ring"]
+        self.assertNotIn("stages", tp4)
+        self.assertEqual(tp4["pool_block_bytes"], 227_840)
+        self.assertEqual(tp4["pool_blocks"], 77_759)
+        self.assertEqual(tp4["vllm_capacity_tokens"], 18_711_942)
+
+
 if __name__ == "__main__":
     unittest.main()
