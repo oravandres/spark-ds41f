@@ -10,6 +10,7 @@ from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
 from spark_ds41.sampling import tilelang_auxiliary, tilelang_topk_ids
+from spark_ds41.sampling.limits import validate_max_logprobs
 
 # Upper bound on the topk kernel's per-iteration gather width.
 _MAX_TOPK_BLOCK = 1024
@@ -29,16 +30,10 @@ def register_topk_scores_warmup(
     )
 
     # The top-k ids kernel takes k up to TOPK_IDS_MAX: a larger --max-logprobs
-    # (or -1, the whole vocabulary) is refused here rather than at its request.
+    # (or -1, the whole vocabulary) is refused here (and earlier during worker init).
     config = get_current_vllm_config_or_none()
     model_config = None if config is None else config.model_config
-    if model_config is not None and not (
-        0 <= model_config.max_logprobs <= tilelang_topk_ids.TOPK_IDS_MAX
-    ):
-        raise ValueError(
-            f"--max-logprobs {model_config.max_logprobs} is outside the TileLang "
-            f"top-k logprobs' range 0..{tilelang_topk_ids.TOPK_IDS_MAX}"
-        )
+    validate_max_logprobs(model_config)
     tilelang_topk_ids.register_topk_ids(logits)
     register_ranks(logits, vocab_size, selected_scores=logits_mode)
     if logits_mode:
