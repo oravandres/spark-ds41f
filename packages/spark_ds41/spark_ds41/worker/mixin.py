@@ -124,6 +124,42 @@ class _RoceBusyLeaseController:
         )
         t.start()
 
+    def _poll_once(self) -> bool:
+        """Release the held lease if idle and the tracked stream is confirmed drained.
+
+        Returns True if a lease was released, False otherwise.
+        """
+        exit_to_call: Callable[[], None] | None = None
+        with self._lock:
+            if self._held_mode == "none":
+                self._wake.clear()
+                return False
+            if self._in_flight > 0:
+                return False
+            if (time.monotonic_ns() - self._last_activity_ns) < _ROCE_IDLE_HOLD_NS:
+                return False
+            stream = self._tracked_stream
+            if stream is not None:
+                try:
+                    done = bool(stream.query())
+                except Exception:
+                    # Do not release g_host_busy while GPU completion is uncertain.
+                    self._last_activity_ns = time.monotonic_ns()
+                    return False
+                if not done:
+                    self._last_activity_ns = time.monotonic_ns()
+                    return False
+            exit_to_call = self._held_exit
+            self._held_mode = "none"
+            self._held_exit = None
+            self._tracked_stream = None
+            self._wake.clear()
+        if exit_to_call is not None:
+            with contextlib.suppress(Exception):
+                exit_to_call()
+            return True
+        return False
+
     def _watch_loop(self) -> None:
         with contextlib.suppress(Exception):
             from spark_ds41.worker.cpu_affinity import (
@@ -134,31 +170,7 @@ class _RoceBusyLeaseController:
         while True:
             self._wake.wait()
             time.sleep(_ROCE_WATCH_POLL_S)
-            exit_to_call: Callable[[], None] | None = None
-            with self._lock:
-                if self._held_mode == "none":
-                    self._wake.clear()
-                    continue
-                if self._in_flight > 0:
-                    continue
-                if (time.monotonic_ns() - self._last_activity_ns) < _ROCE_IDLE_HOLD_NS:
-                    continue
-                stream = self._tracked_stream
-                if stream is not None:
-                    try:
-                        if not stream.query():
-                            self._last_activity_ns = time.monotonic_ns()
-                            continue
-                    except Exception:
-                        pass
-                exit_to_call = self._held_exit
-                self._held_mode = "none"
-                self._held_exit = None
-                self._tracked_stream = None
-                self._wake.clear()
-            if exit_to_call is not None:
-                with contextlib.suppress(Exception):
-                    exit_to_call()
+            self._poll_once()
 
     def enter(self, busy_mode: str, api: tuple) -> tuple | None:
         (
@@ -189,25 +201,24 @@ class _RoceBusyLeaseController:
 
         cur_stream = torch.cuda.current_stream()
         prev_exit: Callable[[], None] | None = None
-        need_enter = False
         with self._lock:
-            self._in_flight += 1
-            self._last_activity_ns = time.monotonic_ns()
-            self._tracked_stream = cur_stream
             if self._held_mode != busy_mode:
+                # Enter the new mode before publishing lease state or exiting the
+                # prior mode: a failed target_enter() leaves ownership and
+                # _in_flight unchanged, and concurrent threads cannot observe the
+                # new mode before target_enter() succeeds.
+                target_enter()
                 prev_exit = self._held_exit
                 self._held_mode = busy_mode
                 self._held_exit = target_exit
-                need_enter = True
                 self._ensure_watcher()
                 self._wake.set()
-        if need_enter:
-            # Enter the new mode before exiting the previous mode so the proxy
-            # never observes a transient 0-busy gap during spin <-> poll handoff.
-            target_enter()
-            if prev_exit is not None:
-                with contextlib.suppress(Exception):
-                    prev_exit()
+            self._in_flight += 1
+            self._last_activity_ns = time.monotonic_ns()
+            self._tracked_stream = cur_stream
+        if prev_exit is not None:
+            with contextlib.suppress(Exception):
+                prev_exit()
         return (target_exit, launch_host_fn, target_cb, True)
 
     def exit(self) -> None:
@@ -281,7 +292,15 @@ def _collective_cause(
     try:
         yield
     except Exception as error:
-        report = failure()
+        try:
+            report = failure()
+        except Exception as diag_error:
+            logger.warning(
+                "RoCE failure diagnostic raised while handling %s: %s",
+                type(error).__name__,
+                diag_error,
+            )
+            report = None
         if report is not None:
             logger.error("GPU fail-stop root cause: %s", report)
             raise RuntimeError(report) from error

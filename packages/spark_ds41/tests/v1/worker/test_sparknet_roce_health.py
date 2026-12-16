@@ -385,3 +385,118 @@ def test_session_roce_spin_lease_avoids_per_step_callbacks_on_live_cuda(monkeypa
         assert "host_func" not in events
     finally:
         worker_mixin.flush_roce_busy_lease()
+
+
+def test_roce_lease_failed_enter_preserves_state_and_in_flight_count(monkeypatch):
+    """A failing target_enter() must not publish the new lease mode, leak _in_flight,
+    drop a previously held mode, or trigger an unmatched exit on flush()."""
+    import spark_ds41.worker.mixin as worker_mixin
+
+    events: list[str] = []
+
+    def fail_poll_enter():
+        events.append("poll_enter_fail")
+        raise RuntimeError("proxy unavailable")
+
+    fake_api = (
+        lambda: events.append("spin_enter"),
+        lambda: events.append("spin_exit"),
+        object(),
+        fail_poll_enter,
+        lambda: events.append("poll_exit"),
+        object(),
+        lambda *args: 0,
+    )
+    fake_stream = SimpleNamespace(query=lambda: True, synchronize=lambda: None)
+    monkeypatch.setattr(worker_mixin.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        worker_mixin.torch.cuda, "is_current_stream_capturing", lambda: False
+    )
+    monkeypatch.setattr(
+        worker_mixin.torch.cuda, "current_stream", lambda *a, **kw: fake_stream
+    )
+
+    ctrl = worker_mixin._RoceBusyLeaseController()
+    try:
+        # 1) Initial failed enter from idle ("none" -> "poll") leaves controller clean.
+        with pytest.raises(RuntimeError, match="proxy unavailable"):
+            ctrl.enter("poll", fake_api)
+        assert ctrl._held_mode == "none"
+        assert ctrl._held_exit is None
+        assert ctrl._in_flight == 0
+        ctrl.flush()
+        assert events == ["poll_enter_fail"]
+
+        # 2) Valid spin enter followed by failed spin -> poll keeps spin lease intact.
+        ctrl.enter("spin", fake_api)
+        ctrl.exit()
+        assert ctrl._held_mode == "spin"
+        assert ctrl._in_flight == 0
+
+        with pytest.raises(RuntimeError, match="proxy unavailable"):
+            ctrl.enter("poll", fake_api)
+        assert ctrl._held_mode == "spin"
+        assert ctrl._in_flight == 0
+        ctrl.flush()
+        assert events == ["poll_enter_fail", "spin_enter", "poll_enter_fail", "spin_exit"]
+    finally:
+        ctrl.flush()
+
+
+def test_roce_lease_watcher_does_not_release_on_stream_query_error(monkeypatch):
+    """When stream.query() raises, the watcher must keep the lease held rather than
+    silently releasing g_host_busy while GPU completion is unconfirmed."""
+    import spark_ds41.worker.mixin as worker_mixin
+
+    events: list[str] = []
+
+    def bad_query():
+        raise RuntimeError("CUDA error: device-side assert triggered")
+
+    fake_api = (
+        lambda: events.append("spin_enter"),
+        lambda: events.append("spin_exit"),
+        object(),
+        lambda: events.append("poll_enter"),
+        lambda: events.append("poll_exit"),
+        object(),
+        lambda *args: 0,
+    )
+    bad_stream = SimpleNamespace(query=bad_query, synchronize=lambda: None)
+    monkeypatch.setattr(worker_mixin.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        worker_mixin.torch.cuda, "is_current_stream_capturing", lambda: False
+    )
+    monkeypatch.setattr(
+        worker_mixin.torch.cuda, "current_stream", lambda *a, **kw: bad_stream
+    )
+
+    ctrl = worker_mixin._RoceBusyLeaseController()
+    # Prevent background thread from racing our deterministic poll check.
+    ctrl._watcher_started = True
+    try:
+        ctrl.enter("spin", fake_api)
+        ctrl.exit()
+        ctrl._last_activity_ns = 0
+        assert ctrl._poll_once() is False
+        assert ctrl._held_mode == "spin"
+        assert events == ["spin_enter"]
+    finally:
+        ctrl.flush()
+
+
+def test_collective_cause_preserves_original_error_when_failure_probe_raises(monkeypatch):
+    """If the RoCE failure diagnostic itself raises, _collective_cause must still
+    propagate the original GPU error rather than masking it."""
+    import spark_ds41.worker.mixin as worker_mixin
+
+    monkeypatch.setattr(worker_mixin, "_get_roce_busy_api", lambda: None)
+    original = RuntimeError("CUDA error: illegal memory access")
+
+    def broken_failure():
+        raise OSError("status page unreadable")
+
+    with pytest.raises(RuntimeError) as raised:
+        with worker_mixin._collective_cause(broken_failure, busy_mode="none"):
+            raise original
+    assert raised.value is original
