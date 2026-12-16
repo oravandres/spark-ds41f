@@ -596,3 +596,77 @@ def test_warm_start_irls_fisher_retention_damps_alternating_domain_swings():
             (5 - accepted).to(torch.int32),
         )
     assert float(est_stat.intercepts[0].item()) > b0_start + 0.35
+
+
+@pytest.mark.parametrize("device_type", ["cpu", "cuda"])
+def test_nonfinite_confidence_features_and_singular_refit_stay_finite(device_type: str):
+    """NaN/+Inf confidence inputs, corrupted slot rows, and singular curvature must
+    neither poison accumulated IRLS statistics nor produce non-finite coefficients."""
+    from spark_ds41.spec_decode.acceptance_estimator import (
+        add_margin_to_confidence_probs,
+    )
+
+    device = torch.device(device_type)
+    # 1) Non-finite raw confidence probabilities and margins must stay bounded/zeroed.
+    probs = torch.tensor([[0.5, float("nan"), float("inf"), 0.5]], device=device)
+    margins = torch.tensor([[float("inf"), 1.0, 1.0, 0.0]], device=device)
+    add_margin_to_confidence_probs(probs, margins)
+    assert torch.isfinite(probs).all()
+    assert probs[0, 1].item() == 0.0
+    assert probs[0, 2].item() == 0.0
+    torch.testing.assert_close(probs[0, 0], probs[0, 3])
+
+    # 2) calibrate_confidence_probs zeros NaN/+Inf entries and marks those slots
+    # invalid (-1) so subsequent accumulation excludes them while keeping healthy slots.
+    est = OnlineAcceptanceEstimator(4, 2, device)
+    est.REFIT_INTERVAL = 1
+    conf = torch.tensor(
+        [
+            [0.7, float("nan")],
+            [float("inf"), 0.6],
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    slots = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    est.calibrate_confidence_probs(conf, slots.repeat_interleave(2))
+    assert torch.isfinite(conf).all()
+    assert conf[0, 1].item() == 0.0
+    assert conf[1, 0].item() == 0.0
+    assert conf[0, 0].item() > 0.0 and conf[1, 1].item() > 0.0
+    assert est.predictions[0, 1].item() < 0.0
+    assert est.predictions[1, 0].item() < 0.0
+
+    # Inject a NaN directly into slot 0 step 1's feature; accumulation + refit must
+    # exclude it and leave info, grad, counts, slope, and intercepts strictly finite.
+    est.features[0, 1] = float("nan")
+    est.step(
+        slots,
+        torch.tensor([2, 2], dtype=torch.int32, device=device),
+        torch.tensor([1, 1], dtype=torch.int32, device=device),
+    )
+    assert torch.isfinite(est.info).all()
+    assert torch.isfinite(est.grad).all()
+    assert torch.isfinite(est.counts).all()
+    assert torch.isfinite(est.slope).all()
+    assert torch.isfinite(est.intercepts).all()
+
+    # 3) Singular curvature (a - sum_shrink == 0) must not apply an unbounded +/-inf step.
+    est_sing = OnlineAcceptanceEstimator(4, 2, device)
+    est_sing.REFIT_INTERVAL = 1
+    est_sing.L2 = 0.0
+    est_sing.info.copy_(
+        torch.tensor([[1.0, 1.0, 1.0], [0.0, 0.0, 1.0]], dtype=torch.float32, device=device)
+    )
+    est_sing.grad.copy_(
+        torch.tensor([[1.0, 0.0], [0.0, 0.0]], dtype=torch.float32, device=device)
+    )
+    est_sing.counts.copy_(torch.tensor([100.0, 100.0], dtype=torch.float32, device=device))
+    w_before = float(est_sing.slope[0].item())
+    est_sing.step(
+        torch.tensor([-1], dtype=torch.int32, device=device),
+        torch.tensor([1], dtype=torch.int32, device=device),
+        torch.tensor([0], dtype=torch.int32, device=device),
+    )
+    assert float(est_sing.slope[0].item()) == w_before
+    assert torch.isfinite(est_sing.intercepts).all()

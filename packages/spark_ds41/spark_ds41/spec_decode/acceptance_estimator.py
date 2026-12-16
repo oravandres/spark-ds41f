@@ -69,16 +69,17 @@ def add_margin_to_confidence_probs(
     has ``confidence_probs``' elements in its order; a row the drafter left at 0
     stays 0, and a NaN margin counts as 0."""
     raw = confidence_probs.float()
+    active = (raw > 0.0) & torch.isfinite(raw)
     eps = 1e-6
-    clamped = raw.clamp(eps, 1.0 - eps)
+    clamped = torch.where(active, raw, torch.full_like(raw, eps)).clamp(eps, 1.0 - eps)
     features = torch.log(clamped / (1.0 - clamped)).clamp(-_MAX_LOG_ODDS, _MAX_LOG_ODDS)
-    margin = torch.nan_to_num(margins.float().view_as(raw), nan=0.0).clamp(
-        0.0, _MARGIN_CAP
-    )
+    margin = torch.nan_to_num(
+        margins.float().view_as(raw), nan=0.0, posinf=0.0, neginf=0.0
+    ).clamp(0.0, _MARGIN_CAP)
     features = (features + gain * torch.log1p(margin)).clamp(
         -_MAX_LOG_ODDS, _MAX_LOG_ODDS
     )
-    probs = torch.where(raw > 0.0, torch.sigmoid(features), torch.zeros_like(raw))
+    probs = torch.where(active, torch.sigmoid(features), torch.zeros_like(raw))
     confidence_probs.copy_(probs.to(confidence_probs.dtype))
 
 
@@ -454,12 +455,23 @@ class OnlineAcceptanceEstimator:
         labels = (steps < num_accepted[:, None]).to(torch.float32)
         feat = self.features[safe_slots]
         pred = self.predictions[safe_slots]
-        w = torch.where(observed, pred * (1.0 - pred), torch.zeros_like(pred))
-        resid = torch.where(observed, labels - pred, torch.zeros_like(pred))
-        self.info[:, 0] += (w * feat * feat).sum(dim=0)
-        self.info[:, 1] += (w * feat).sum(dim=0)
+        finite_obs = (
+            torch.isfinite(feat)
+            & torch.isfinite(pred)
+            & (pred >= 0.0)
+            & (pred <= 1.0)
+        )
+        observed = observed & finite_obs
+        safe_feat = torch.where(finite_obs, feat, torch.zeros_like(feat))
+        safe_pred = torch.where(finite_obs, pred, torch.zeros_like(pred))
+        w = torch.where(
+            observed, safe_pred * (1.0 - safe_pred), torch.zeros_like(safe_pred)
+        )
+        resid = torch.where(observed, labels - safe_pred, torch.zeros_like(safe_pred))
+        self.info[:, 0] += (w * safe_feat * safe_feat).sum(dim=0)
+        self.info[:, 1] += (w * safe_feat).sum(dim=0)
         self.info[:, 2] += w.sum(dim=0)
-        self.grad[:, 0] += (resid * feat).sum(dim=0)
+        self.grad[:, 0] += (resid * safe_feat).sum(dim=0)
         self.grad[:, 1] += resid.sum(dim=0)
         self.counts += observed.to(torch.float32).sum(dim=0)
 
@@ -468,30 +480,42 @@ class OnlineAcceptanceEstimator:
             return
         self._steps_since_refit = 0
 
-        a_k = self.info[:, 0]
-        b_k = self.info[:, 1]
-        c_k = self.info[:, 2] + self.L2
+        clean_info = torch.where(
+            torch.isfinite(self.info), self.info, torch.zeros_like(self.info)
+        )
+        clean_grad = torch.where(
+            torch.isfinite(self.grad), self.grad, torch.zeros_like(self.grad)
+        )
+        clean_counts = torch.where(
+            torch.isfinite(self.counts), self.counts, torch.zeros_like(self.counts)
+        )
+        a_k = clean_info[:, 0]
+        b_k = clean_info[:, 1]
+        c_k = clean_info[:, 2] + self.L2
         a = a_k.sum() + self.L2
-        g0 = self.grad[:, 0].sum()
-        g1_k = self.grad[:, 1]
-        n = self.counts
+        g0 = clean_grad[:, 0].sum()
+        g1_k = clean_grad[:, 1]
+        n = clean_counts
         w_cur = self.slope[0]
         bias_cur = self.intercepts
 
         shrink = b_k * b_k / c_k
         coupling = b_k * g1_k / c_k
-        step_w = (g0 - coupling.sum()) / (a - shrink.sum())
+        denom = a - shrink.sum()
+        step_w = (g0 - coupling.sum()) / denom
         total_n = n.sum()
         step_w = step_w * (total_n / (total_n + self.DAMPING_OBSERVATIONS))
-        if torch.isnan(step_w) or (w_cur + step_w < 0.0):
+        if (not torch.isfinite(step_w)) or (denom <= 0.0) or (w_cur + step_w < 0.0):
             step_w = torch.zeros_like(step_w)
         step_w = step_w.clamp(-self.MAX_STEP, self.MAX_STEP)
-        new_w = (w_cur + step_w).clamp_max(self.MAX_SLOPE)
+        new_w = (w_cur + step_w).clamp(0.0, self.MAX_SLOPE)
 
         step_bias = (g1_k - b_k * step_w) / c_k
         step_bias = step_bias * (n / (n + self.DAMPING_OBSERVATIONS))
         step_bias = torch.where(
-            torch.isnan(step_bias), torch.zeros_like(step_bias), step_bias
+            (c_k > 0.0) & torch.isfinite(step_bias),
+            step_bias,
+            torch.zeros_like(step_bias),
         )
         step_bias = step_bias.clamp(-self.MAX_STEP, self.MAX_STEP)
         new_bias = (bias_cur + step_bias).clamp(
@@ -500,9 +524,9 @@ class OnlineAcceptanceEstimator:
         self.slope[0] = new_w
         self.intercepts.copy_(new_bias)
         self._sync_params_across_tp()
-        self.info.mul_(self.INFO_RETENTION)
+        self.info.copy_(clean_info * self.INFO_RETENTION)
         self.grad.zero_()
-        self.counts.mul_(self.INFO_RETENTION)
+        self.counts.copy_(clean_counts * self.INFO_RETENTION)
         self._refits += 1
 
     def _sync_params_across_tp(self) -> None:
@@ -561,9 +585,13 @@ class OnlineAcceptanceEstimator:
 
         if confidence_probs.device.type != "cuda":
             raw = confidence_probs.float()
-            active = raw > 0.0
+            finite_raw = torch.isfinite(raw)
+            active = (raw > 0.0) & finite_raw
+            corrupted = ~finite_raw
             eps = 1e-6
-            clamped = raw.clamp(eps, 1.0 - eps)
+            clamped = torch.where(active, raw, torch.full_like(raw, eps)).clamp(
+                eps, 1.0 - eps
+            )
             features = torch.log(clamped / (1.0 - clamped)).clamp(
                 -_MAX_LOG_ODDS, _MAX_LOG_ODDS
             )
@@ -579,11 +607,17 @@ class OnlineAcceptanceEstimator:
             if valid.any():
                 live_slots = req_slots[valid]
                 live_active = active[valid]
+                live_corrupted = corrupted[valid]
                 self.features[live_slots] = torch.where(
                     live_active, features[valid], self.features[live_slots]
                 )
-                self.predictions[live_slots] = torch.where(
+                updated_preds = torch.where(
                     live_active, probs[valid], self.predictions[live_slots]
+                )
+                self.predictions[live_slots] = torch.where(
+                    live_corrupted,
+                    torch.full_like(updated_preds, -1.0),
+                    updated_preds,
                 )
             return
 

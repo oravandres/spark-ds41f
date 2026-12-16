@@ -119,17 +119,23 @@ def accumulate_kernel(num_steps: int, idx_dtype: str):
                     if (st64 <= n_acc) and (st64 < n_adm):
                         feat = features[safe_req, step]
                         pr = predictions[safe_req, step]
-                        lbl = T.if_then_else(
-                            st64 < n_acc, T.float32(1.0), T.float32(0.0)
-                        )
-                        w = pr * (T.float32(1.0) - pr)
-                        res = lbl - pr
-                        a_acc = a_acc + w * feat * feat
-                        b_acc = b_acc + w * feat
-                        c_acc = c_acc + w
-                        g0_acc = g0_acc + res * feat
-                        g1_acc = g1_acc + res
-                        cnt_acc = cnt_acc + T.float32(1.0)
+                        if (
+                            (feat < T.infinity(T.float32))
+                            & (feat > -T.infinity(T.float32))
+                            & (pr >= T.float32(0.0))
+                            & (pr <= T.float32(1.0))
+                        ):
+                            lbl = T.if_then_else(
+                                st64 < n_acc, T.float32(1.0), T.float32(0.0)
+                            )
+                            w = pr * (T.float32(1.0) - pr)
+                            res = lbl - pr
+                            a_acc = a_acc + w * feat * feat
+                            b_acc = b_acc + w * feat
+                            c_acc = c_acc + w
+                            g0_acc = g0_acc + res * feat
+                            g1_acc = g1_acc + res
+                            cnt_acc = cnt_acc + T.float32(1.0)
 
             s_vals[0, tx] = a_acc
             s_vals[1, tx] = b_acc
@@ -182,13 +188,43 @@ def refit_kernel(num_steps: int):
             s_red = T.alloc_shared((5, threads), T.float32)
             active = tx < num_steps
 
-            a_k = T.if_then_else(active, info[tx, 0], T.float32(0.0))
-            b_k = T.if_then_else(active, info[tx, 1], T.float32(0.0))
-            c_raw = T.if_then_else(active, info[tx, 2], T.float32(0.0))
+            a_raw = T.if_then_else(active, info[tx, 0], T.float32(0.0))
+            b_raw = T.if_then_else(active, info[tx, 1], T.float32(0.0))
+            c_raw0 = T.if_then_else(active, info[tx, 2], T.float32(0.0))
+            g0_raw = T.if_then_else(active, grad[tx, 0], T.float32(0.0))
+            g1_raw = T.if_then_else(active, grad[tx, 1], T.float32(0.0))
+            n_raw = T.if_then_else(active, counts[tx], T.float32(0.0))
+            a_k = T.if_then_else(
+                (a_raw < T.infinity(T.float32)) & (a_raw > -T.infinity(T.float32)),
+                a_raw,
+                T.float32(0.0),
+            )
+            b_k = T.if_then_else(
+                (b_raw < T.infinity(T.float32)) & (b_raw > -T.infinity(T.float32)),
+                b_raw,
+                T.float32(0.0),
+            )
+            c_raw = T.if_then_else(
+                (c_raw0 < T.infinity(T.float32)) & (c_raw0 > -T.infinity(T.float32)),
+                c_raw0,
+                T.float32(0.0),
+            )
             c_k = c_raw + l2
-            g0_k = T.if_then_else(active, grad[tx, 0], T.float32(0.0))
-            g1_k = T.if_then_else(active, grad[tx, 1], T.float32(0.0))
-            n_k = T.if_then_else(active, counts[tx], T.float32(0.0))
+            g0_k = T.if_then_else(
+                (g0_raw < T.infinity(T.float32)) & (g0_raw > -T.infinity(T.float32)),
+                g0_raw,
+                T.float32(0.0),
+            )
+            g1_k = T.if_then_else(
+                (g1_raw < T.infinity(T.float32)) & (g1_raw > -T.infinity(T.float32)),
+                g1_raw,
+                T.float32(0.0),
+            )
+            n_k = T.if_then_else(
+                (n_raw < T.infinity(T.float32)) & (n_raw > -T.infinity(T.float32)),
+                n_raw,
+                T.float32(0.0),
+            )
 
             s_red[0, tx] = a_k
             s_red[1, tx] = g0_k
@@ -210,19 +246,23 @@ def refit_kernel(num_steps: int):
             total_n = s_red[4, 0]
 
             w = slope[0]
-            raw_step_w = ((g0 - sum_coupling) / (a - sum_shrink)) * (
+            denom = a - sum_shrink
+            raw_step_w = ((g0 - sum_coupling) / denom) * (
                 total_n / (total_n + damping)
             )
             step_w = T.alloc_var(
                 T.float32,
                 init=T.if_then_else(
-                    (raw_step_w == raw_step_w) & (w + raw_step_w >= T.float32(0.0)),
+                    (denom > T.float32(0.0))
+                    & (raw_step_w < T.infinity(T.float32))
+                    & (raw_step_w > -T.infinity(T.float32))
+                    & (w + raw_step_w >= T.float32(0.0)),
                     raw_step_w,
                     T.float32(0.0),
                 ),
             )
             step_w = T.min(T.max(step_w, -max_step), max_step)
-            new_w = T.min(w + step_w, max_slope)
+            new_w = T.min(T.max(w + step_w, T.float32(0.0)), max_slope)
 
             if active:
                 bias_k = intercepts[tx]
@@ -230,7 +270,11 @@ def refit_kernel(num_steps: int):
                 step_b = T.alloc_var(
                     T.float32,
                     init=T.if_then_else(
-                        raw_step_b == raw_step_b, raw_step_b, T.float32(0.0)
+                        (c_k > T.float32(0.0))
+                        & (raw_step_b < T.infinity(T.float32))
+                        & (raw_step_b > -T.infinity(T.float32)),
+                        raw_step_b,
+                        T.float32(0.0),
                     ),
                 )
                 step_b = T.min(T.max(step_b, -max_step), max_step)
@@ -281,28 +325,36 @@ def calibrate_confidence_kernel(num_steps: int, conf_dtype: str, idx_dtype: str)
                 batch_idx = T.truncdiv(token_idx, num_steps)
                 step = T.truncmod(token_idx, num_steps)
                 raw_prob = T.cast(conf[batch_idx, step], T.float32)
-                if raw_prob <= T.float32(0.0):
-                    conf[batch_idx, step] = T.cast(T.float32(0.0), conf_dtype)
+                if (raw_prob < T.infinity(T.float32)) & (
+                    raw_prob > -T.infinity(T.float32)
+                ):
+                    if raw_prob > T.float32(0.0):
+                        eps = T.float32(1e-6)
+                        clamped = T.min(T.max(raw_prob, eps), T.float32(1.0) - eps)
+                        feat = T.min(
+                            T.max(
+                                T.log(clamped / (T.float32(1.0) - clamped)),
+                                -max_log_odds,
+                            ),
+                            max_log_odds,
+                        )
+                        weight = slope[0]
+                        bias = intercepts[step]
+                        prob = T.float32(1.0) / (
+                            T.float32(1.0) + T.exp(-(weight * feat + bias))
+                        )
+                        conf[batch_idx, step] = T.cast(prob, conf_dtype)
+                        req_state_idx = T.cast(idx_mapping[token_idx], T.int64)
+                        if req_state_idx >= T.int64(0):
+                            features[req_state_idx, step] = feat
+                            predictions[req_state_idx, step] = prob
+                    else:
+                        conf[batch_idx, step] = T.cast(T.float32(0.0), conf_dtype)
                 else:
-                    eps = T.float32(1e-6)
-                    clamped = T.min(T.max(raw_prob, eps), T.float32(1.0) - eps)
-                    feat = T.min(
-                        T.max(
-                            T.log(clamped / (T.float32(1.0) - clamped)),
-                            -max_log_odds,
-                        ),
-                        max_log_odds,
-                    )
-                    weight = slope[0]
-                    bias = intercepts[step]
-                    prob = T.float32(1.0) / (
-                        T.float32(1.0) + T.exp(-(weight * feat + bias))
-                    )
-                    conf[batch_idx, step] = T.cast(prob, conf_dtype)
+                    conf[batch_idx, step] = T.cast(T.float32(0.0), conf_dtype)
                     req_state_idx = T.cast(idx_mapping[token_idx], T.int64)
                     if req_state_idx >= T.int64(0):
-                        features[req_state_idx, step] = feat
-                        predictions[req_state_idx, step] = prob
+                        predictions[req_state_idx, step] = T.float32(-1.0)
 
     return calibrate_confidence
 
@@ -477,17 +529,26 @@ def predict_kernel(
                     else:
                         st = T.cast(step_buf[0], T.int64)
                         batch_idx = T.cast(token_idx, T.int64)
-                    comp = T.max(s_val[0] - T.float32(1.0), T.float32(0.0))
-                    raw_feat = T.if_then_else(
-                        comp > T.float32(0.0), -T.log(comp), max_log_odds
-                    )
-                    feat = T.min(T.max(raw_feat, -max_log_odds), max_log_odds)
-                    features[req_state, st] = feat
-                    prob = T.float32(1.0) / (
-                        T.float32(1.0) + T.exp(-(slope[0] * feat + intercepts[st]))
-                    )
-                    predictions[req_state, st] = prob
-                    conf[batch_idx, st] = T.cast(prob, conf_dtype)
+                    if (
+                        (g_max < T.infinity(T.float32))
+                        & (g_max == g_max)
+                        & (s_val[0] < T.infinity(T.float32))
+                        & (s_val[0] == s_val[0])
+                    ):
+                        comp = T.max(s_val[0] - T.float32(1.0), T.float32(0.0))
+                        raw_feat = T.if_then_else(
+                            comp > T.float32(0.0), -T.log(comp), max_log_odds
+                        )
+                        feat = T.min(T.max(raw_feat, -max_log_odds), max_log_odds)
+                        features[req_state, st] = feat
+                        prob = T.float32(1.0) / (
+                            T.float32(1.0) + T.exp(-(slope[0] * feat + intercepts[st]))
+                        )
+                        predictions[req_state, st] = prob
+                        conf[batch_idx, st] = T.cast(prob, conf_dtype)
+                    else:
+                        predictions[req_state, st] = T.float32(-1.0)
+                        conf[batch_idx, st] = T.cast(T.float32(0.0), conf_dtype)
 
     return predict
 
