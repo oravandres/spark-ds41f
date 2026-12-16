@@ -45,6 +45,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from spark_ds41.model.dspark_markov import (
     DSparkConfidenceHead,
     DSparkMarkovHead,
+    apply_markov_bias_transforms,
 )
 from vllm.model_executor.models.utils import maybe_prefix
 from spark_ds41.direct_io.weight_transfer import copy_weight
@@ -1130,8 +1131,11 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
             weight = w2.weight[index]
         bias = torch.bmm(weight, markov_embed.to(weight.dtype).unsqueeze(-1))
         bias = bias.squeeze(-1).to(values.dtype)
-        if self.logits_processor.scale != 1.0:
-            bias = bias * self.logits_processor.scale
+        bias = apply_markov_bias_transforms(
+            bias,
+            scale=self.logits_processor.scale,
+            soft_cap=getattr(self.logits_processor, "soft_cap", None),
+        )
         return values + bias
 
     def apply_markov_bias_gathered(

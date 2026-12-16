@@ -9,11 +9,15 @@ import torch
 from spark_ds41.model.dspark import DSparkDeepseekV4ForCausalLM
 
 
-def _draft(weight: torch.Tensor, scale: float = 1.0) -> DSparkDeepseekV4ForCausalLM:
+def _draft(
+    weight: torch.Tensor, scale: float = 1.0, soft_cap: float | None = None
+) -> DSparkDeepseekV4ForCausalLM:
     draft = DSparkDeepseekV4ForCausalLM.__new__(DSparkDeepseekV4ForCausalLM)
     head = SimpleNamespace(markov_w2=SimpleNamespace(weight=weight))
     object.__setattr__(draft, "model", SimpleNamespace(markov_head=head))
-    object.__setattr__(draft, "logits_processor", SimpleNamespace(scale=scale))
+    object.__setattr__(
+        draft, "logits_processor", SimpleNamespace(scale=scale, soft_cap=soft_cap)
+    )
     return draft
 
 
@@ -88,3 +92,54 @@ def test_gathered_markov_bias_with_packed_bf16_w2():
         embed, torch.full_like(base, float("-inf")), values, index
     )
     assert torch.equal(packed_out.view(torch.int16), unpacked_out.view(torch.int16))
+
+
+@pytest.mark.parametrize("scale", [1.0, 0.5])
+@pytest.mark.parametrize("soft_cap", [2.0, 5.0])
+def test_markov_topk_and_gathered_paths_apply_soft_cap_before_scale(scale, soft_cap):
+    """Both DSparkDeepseekV4ForCausalLM and DSparkMarkovHead top-k/gathered bias paths
+    must apply soft_cap before scale, matching LogitsProcessor.forward."""
+    from spark_ds41.model.dspark_markov import DSparkMarkovHead
+
+    torch.manual_seed(7)
+    vocab, rank, reqs, k = 64, 8, 3, 16
+    weight = torch.randn(vocab, rank, dtype=torch.float32) * 3.0
+    embed = torch.randn(reqs, rank, dtype=torch.float32) * 3.0
+    base = torch.randn(reqs, vocab, dtype=torch.float32)
+    values, index = base.topk(k, dim=-1)
+
+    raw_bias = embed @ weight.T
+    dense_bias = torch.tanh(raw_bias / soft_cap) * soft_cap * scale
+    expected_cand = values + dense_bias.gather(1, index)
+
+    # 1) DSparkDeepseekV4ForCausalLM top-k and gathered paths.
+    draft = _draft(weight, scale=scale, soft_cap=soft_cap)
+    got_topk = draft.apply_markov_bias_topk(embed, values, index)
+    torch.testing.assert_close(got_topk, expected_cand)
+    got_gathered = draft.apply_markov_bias_gathered(
+        embed, torch.full_like(base, float("-inf")), values, index
+    )
+    torch.testing.assert_close(got_gathered.gather(1, index), expected_cand)
+
+    # 2) DSparkMarkovHead top-k and gathered paths.
+    head = DSparkMarkovHead.__new__(DSparkMarkovHead)
+    object.__setattr__(
+        head,
+        "markov_w2",
+        SimpleNamespace(
+            weight=weight, _retain_weight_for_gather=False, is_w4a16_nvfp4=False
+        ),
+    )
+    got_head_topk = head.apply_bias_topk(
+        embed, values, index, scale=scale, soft_cap=soft_cap
+    )
+    torch.testing.assert_close(got_head_topk, expected_cand)
+    got_head_gathered = head.apply_bias_gathered(
+        embed,
+        torch.full_like(base, float("-inf")),
+        values,
+        index,
+        scale=scale,
+        soft_cap=soft_cap,
+    )
+    torch.testing.assert_close(got_head_gathered.gather(1, index), expected_cand)

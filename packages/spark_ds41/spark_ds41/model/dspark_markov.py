@@ -25,6 +25,21 @@ from vllm.platforms import current_platform
 logger = init_logger(__name__)
 
 
+def apply_markov_bias_transforms(
+    bias: torch.Tensor,
+    *,
+    scale: float = 1.0,
+    soft_cap: float | None = None,
+) -> torch.Tensor:
+    """Apply LogitsProcessor transforms to Markov bias in exact forward order:
+    soft-cap (``tanh(bias / soft_cap) * soft_cap``) before scaling."""
+    if soft_cap is not None:
+        bias = torch.tanh(bias / soft_cap) * soft_cap
+    if scale != 1.0:
+        bias = bias * scale
+    return bias
+
+
 class DSparkMarkovHead(nn.Module):
     """Sequential transition-bias head (low-rank V x r, r x V).
 
@@ -116,6 +131,7 @@ class DSparkMarkovHead(nn.Module):
         values: torch.Tensor,
         index: torch.Tensor,
         scale: float = 1.0,
+        soft_cap: float | None = None,
     ) -> torch.Tensor:
         """Apply the Markov bias only to selected rows of ``logits``.
 
@@ -123,10 +139,14 @@ class DSparkMarkovHead(nn.Module):
         positions. This method scatters the corrected candidate values into
         that dense buffer so the normal sampler sees the truncated proposal.
         """
-        if self.markov_w2._retain_weight_for_gather and self.markov_w2.is_w4a16_nvfp4:
+        if (
+            soft_cap is None
+            and self.markov_w2._retain_weight_for_gather
+            and self.markov_w2.is_w4a16_nvfp4
+        ):
             # Use the fast Triton kernel for W4A16 NVFP4 weights with BF16
-            # activations on CUDA. FP16 activations, non-CUDA accelerators, and
-            # CPU use the slower dequantize/scatter fallback below.
+            # activations on CUDA. FP16 activations, non-CUDA accelerators,
+            # soft-capped processors, and CPU use the dequantize/scatter path below.
             if (
                 current_platform.is_cuda()
                 and markov_embed.is_cuda
@@ -146,7 +166,9 @@ class DSparkMarkovHead(nn.Module):
                 )
                 return logits
 
-        corrected = self.apply_bias_topk(markov_embed, values, index, scale)
+        corrected = self.apply_bias_topk(
+            markov_embed, values, index, scale=scale, soft_cap=soft_cap
+        )
         return logits.scatter_(1, index, corrected)
 
     def apply_bias_topk(
@@ -155,6 +177,7 @@ class DSparkMarkovHead(nn.Module):
         values: torch.Tensor,
         index: torch.Tensor,
         scale: float = 1.0,
+        soft_cap: float | None = None,
     ) -> torch.Tensor:
         """Return ``values + markov_bias`` ([num_reqs, k]) on the selected candidates
         without scattering into a dense vocabulary buffer."""
@@ -181,14 +204,18 @@ class DSparkMarkovHead(nn.Module):
                     "Gathered Markov projection requires unquantized weights or "
                     "retained ModelOpt W4A16 NVFP4 weights."
                 )
-        corrected = values.unsqueeze(-1).clone()
-        corrected.baddbmm_(
-            weight,
-            markov_embed.unsqueeze(-1),
-            beta=1.0,
-            alpha=scale,
-        )
-        return corrected.squeeze(-1)
+        if soft_cap is None:
+            corrected = values.unsqueeze(-1).clone()
+            corrected.baddbmm_(
+                weight,
+                markov_embed.unsqueeze(-1),
+                beta=1.0,
+                alpha=scale,
+            )
+            return corrected.squeeze(-1)
+        bias = torch.bmm(weight, markov_embed.unsqueeze(-1)).squeeze(-1).to(values.dtype)
+        bias = apply_markov_bias_transforms(bias, scale=scale, soft_cap=soft_cap)
+        return values + bias
 
 
 class DSparkConfidenceHead(nn.Module):
