@@ -1528,3 +1528,83 @@ def test_single_collective_multirank_shard_verification_and_sampling(
         torch.accelerator.synchronize()
         assert wide_s.shape == (3, 16)
         assert wide_n.shape == (3,)
+
+
+def test_greedy_shard_verify_writes_bonus_when_drafts_exceed_kernel_steps():
+    """Greedy shard verification must write the bonus token and exclude it from
+    alternates when all ``kernel_steps`` drafts are accepted even if the request
+    scheduled more drafts than ``kernel_steps``."""
+    from spark_ds41.sampling import tilelang_rejection as tr_mod
+
+    vocab = 512
+    # Req 0: 4 drafts > kernel_steps=2, all checked drafts accepted (bonus at row 2)
+    # Req 1: 4 drafts > kernel_steps=2, rejected at step 1 (target at row 6)
+    # Req 2: 2 drafts == kernel_steps=2, all accepted (exact boundary, bonus at row 12)
+    cu = torch.tensor([0, 5, 10, 13], dtype=torch.int32, device=DEVICE)
+    num_logits = int(cu[-1])
+    logits = torch.full((num_logits, vocab), -5.0, dtype=torch.float32, device=DEVICE)
+    targets = [
+        10, 20, 77, 99, 100,  # req 0 (5 rows -> 4 drafts); row 2 bonus=77, runner-up=88
+        11, 55, 78, 98, 101,  # req 1 (5 rows -> 4 drafts); row 6 rejects draft 21 -> target 55
+        12, 22, 79,           # req 2 (3 rows -> 2 drafts); row 12 bonus=79, runner-up=89
+    ]
+    for row, tok in enumerate(targets):
+        logits[row, tok] = 10.0
+    logits[2, 88] = 9.0
+    logits[6, 66] = 9.0
+    logits[12, 89] = 9.0
+
+    drafts = torch.tensor(
+        [
+            0, 10, 20, 30, 40,  # req 0: drafts [10, 20, 30, 40] -> first 2 match targets
+            0, 11, 21, 31, 41,  # req 1: drafts [11, 21, 31, 41] -> draft 1 mismatches (55)
+            0, 12, 22,          # req 2: drafts [12, 22] -> both match targets
+        ],
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    idx_mapping = torch.tensor([0, 1, 2], dtype=torch.int32, device=DEVICE)
+    expanded_idx = torch.tensor(
+        [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2], dtype=torch.int32, device=DEVICE
+    )
+    pos = torch.arange(num_logits, dtype=torch.int64, device=DEVICE)
+    temperature = torch.zeros(3, dtype=torch.float32, device=DEVICE)
+    seeds = torch.zeros(3, dtype=torch.int64, device=DEVICE)
+
+    sentinel = 999_999
+    sampled_buf = torch.full((3, 5), sentinel, dtype=torch.int64, device=DEVICE)
+    num_sampled_buf = torch.full((3,), -1, dtype=torch.int32, device=DEVICE)
+    alts_buf = torch.full((3, 1), sentinel, dtype=torch.int64, device=DEVICE)
+
+    out_s, out_n, out_alts = tr_mod._run_verify_and_resample_from_shards(
+        target_logits=logits,
+        draft_sampled=drafts,
+        cu_num_logits=cu,
+        pos=pos,
+        idx_mapping=idx_mapping,
+        expanded_idx_mapping=expanded_idx,
+        temperature=temperature,
+        seed=seeds,
+        num_speculative_steps=4,
+        vocab_start=0,
+        vocab_size=vocab,
+        tp_size=1,
+        kernel_steps=2,
+        num_alternates=1,
+        sampled=sampled_buf,
+        num_sampled=num_sampled_buf,
+        alternates=alts_buf,
+    )
+    torch.accelerator.synchronize()
+
+    assert out_n.tolist() == [3, 2, 3]
+    # Req 0: bonus token at stop_pos == kernel_steps == 2 must be written (not sentinel).
+    assert out_s[0, :3].tolist() == [10, 20, 77]
+    assert out_alts[0, 0].item() == 88
+    # Req 1: partial rejection at step 1 keeps target 55 and untouched tail.
+    assert out_s[1, :2].tolist() == [11, 55]
+    assert out_s[1, 2].item() == sentinel
+    assert out_alts[1, 0].item() == 66
+    # Req 2: exact boundary num_drafts == kernel_steps == 2 writes bonus 79.
+    assert out_s[2, :3].tolist() == [12, 22, 79]
+    assert out_alts[2, 0].item() == 89
