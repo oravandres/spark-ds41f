@@ -447,3 +447,62 @@ def test_rank_shards_of_partial_packs_preserve_payload_bits():
     got = concat_rank_shards(gathered, 2, (4, 5))
     assert got is not None and got.is_contiguous()
     assert torch.equal(got.view(torch.int16), expected.view(torch.int16))
+
+
+def test_ring4_relay_rejects_unequal_or_list_payloads_without_sending(topology):
+    """Invalid or mixed-width ring4 relay calls raise ValueError before posting
+    any NCCL send/recv, while mixed-width direct exchanges continue working."""
+    topology("ring4")
+    ring = _Fabric(4)
+    comm = _Comm(ring, 0)
+    chunks = torch.zeros((4, 5, 16), dtype=torch.bfloat16)
+    parts_list = [
+        torch.empty((5, w), dtype=torch.bfloat16) for w in (16, 8, 8, 0)
+    ]
+
+    with pytest.raises(ValueError, match="uniform 4-rank tensors"):
+        exchange_into(comm, chunks, parts_list, 0, 4)
+    with pytest.raises(ValueError, match="uniform 4-rank tensors"):
+        exchange_into(comm, parts_list, chunks, 0, 4)
+    with pytest.raises(ValueError, match="matching"):
+        exchange_into(comm, chunks, torch.empty((4, 5, 8), dtype=torch.bfloat16), 0, 4)
+    with pytest.raises(ValueError, match="matching"):
+        exchange_into(comm, chunks, torch.empty((4, 5, 16), dtype=torch.float32), 0, 4)
+    assert dict(ring.groups) == {}
+    assert ring.pairs == set()
+
+    # Behind a switch (direct), mixed-width per-peer lists still exchange cleanly.
+    topology("direct")
+    widths = (16, 8, 8, 0)
+    local = 5
+    sent = [
+        torch.arange(4 * local * w, dtype=torch.int16).view(4, local, w) + (r * 1000)
+        for r, w in enumerate(widths)
+    ]
+    switch = _Fabric(4, switched=True)
+    received = [None] * 4
+    errors = []
+
+    def peer_main(rank):
+        try:
+            recv = [
+                sent[rank][rank]
+                if peer == rank
+                else torch.empty((local, widths[peer]), dtype=torch.int16)
+                for peer in range(4)
+            ]
+            exchange_into(_Comm(switch, rank), sent[rank], recv, rank, 4)
+            received[rank] = recv
+        except BaseException as exc:
+            errors.append(exc)
+            switch.barrier.abort()
+
+    threads = [threading.Thread(target=peer_main, args=(r,)) for r in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    for rank in range(4):
+        for peer in range(4):
+            assert torch.equal(received[rank][peer], sent[peer][rank])

@@ -631,6 +631,25 @@ def exchange_into(
     row range of a larger buffer will do). ``comm`` is the group's PyNCCL
     communicator (``send``, ``recv``, ``group_start``, ``group_end``)."""
     if world == 4 and ring4_relay():
+        if not (0 <= rank < 4):
+            raise ValueError(f"ring4 relay rank must be in [0, 4), got {rank}")
+        if not isinstance(chunks, torch.Tensor) or not isinstance(parts, torch.Tensor):
+            raise ValueError(
+                "ring4 relay exchange_into requires uniform 4-rank tensors for chunks and parts"
+            )
+        if (
+            chunks.ndim < 2
+            or chunks.shape[0] != 4
+            or tuple(parts.shape) != tuple(chunks.shape)
+            or parts.dtype != chunks.dtype
+            or parts.device != chunks.device
+        ):
+            raise ValueError(
+                "ring4 relay exchange_into requires matching (4, L, ...) tensors "
+                "with equal dtype and device; got "
+                f"chunks={tuple(chunks.shape)}/{chunks.dtype} "
+                f"and parts={tuple(parts.shape)}/{parts.dtype}"
+            )
         nxt, prv, opp = (rank + 1) % 4, (rank + 3) % 4, (rank + 2) % 4
         half = -(-chunks.shape[1] // 2)
         # Halves of the opposite rank's chunks, in transit: from the previous rank

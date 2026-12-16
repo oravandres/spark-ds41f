@@ -285,8 +285,19 @@ class TileLangWOProjection:
         self.sp_shards: tuple[_Weight | _PeerWeight, ...] | None = None
 
     def enable_sp(self, rank_groups: tuple[int, ...]) -> None:
-        """Record every TP rank's trimmed WO group count for SP local projection."""
-        self.sp_rank_groups = tuple(int(g) for g in rank_groups)
+        """Record every TP rank's trimmed WO group count for SP local projection.
+
+        A 4-rank ring relay requires uniform per-rank payloads; for unequal
+        4-rank group counts on a ring, skip SP peer binding on all ranks so
+        attention falls back to ``project_reduce_scatter``."""
+        groups = tuple(int(g) for g in rank_groups)
+        if len(groups) == 4 and len(set(groups)) > 1:
+            from . import collectives
+
+            if collectives.ring4_relay():
+                self.sp_rank_groups = ()
+                return
+        self.sp_rank_groups = groups
 
     def _sp_prefill_calls(self) -> dict[int, prepare.TileLangCall]:
         if not self.sp_rank_groups:
@@ -412,11 +423,20 @@ class TileLangWOProjection:
 
     def can_project_sp(self, sp_rows) -> bool:
         """Whether SP local WO-B shards are bound for ``sp_rows``."""
-        return (
-            self.sp_shards is not None
-            and len(self.sp_shards) == sp_rows.world_size
-            and 0 <= sp_rows.rank < sp_rows.world_size
-        )
+        if (
+            self.sp_shards is None
+            or len(self.sp_shards) != sp_rows.world_size
+            or not (0 <= sp_rows.rank < sp_rows.world_size)
+        ):
+            return False
+        if sp_rows.world_size == 4:
+            widths = {shard.weight.shape[1] for shard in self.sp_shards}
+            if len(widths) > 1:
+                from . import collectives
+
+                if collectives.ring4_relay():
+                    return False
+        return True
 
     def _project_sp_shard(
         self,

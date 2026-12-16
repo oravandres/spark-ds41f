@@ -2274,3 +2274,129 @@ def test_sp_front_without_swa_keeps_uniform_collective_on_zero_head_ranks(
         ("gather_mxfp8", (4, 1280), 1),
         ("o_proj", (20, n_local_heads, 512)),
     ]
+
+
+@pytest.mark.parametrize("tokens,slices", [(1, 1), (7, 1), (9, 2)])
+def test_unequal_ring4_wo_skips_sp_binding_and_uses_project_reduce_scatter(
+    monkeypatch, tokens, slices
+):
+    """On a 4-rank ring relay with unequal group counts (including a zero-width
+    peer), ``TileLangWOProjection`` skips SP peer binding on every rank so
+    ``_o_proj`` falls back to ``project_reduce_scatter`` with exact parity for
+    1, odd and sliced rows, while equal rings and mixed direct topologies still
+    enable SP local projection."""
+    from torch import nn
+    from spark_ds41.model import attention, l2_prefetch, sp_prefill
+    from spark_ds41.tilelang import collectives, columns
+    from spark_ds41.tilelang import wo as tl_wo
+
+    unequal_groups = (3, 2, 2, 0)
+    equal_groups = (2, 2, 2, 2)
+    hidden = 64
+    rank_width = 128
+    head_dim = 64
+
+    def make_proj(groups: int):
+        cols = groups * rank_width
+        wo_a = nn.Module()
+        wo_a.o_lora_rank = rank_width
+        wo_a.weight = nn.Parameter(torch.zeros((cols, head_dim), dtype=torch.uint8).view(torch.float8_e4m3fn), requires_grad=False)
+        wo_a.weight_scale_inv = nn.Parameter(torch.zeros((cols // 32, head_dim // 32), dtype=torch.uint8), requires_grad=False)
+        wo_b = nn.Module()
+        wo_b.weight = nn.Parameter(torch.zeros((hidden, cols), dtype=torch.uint8).view(torch.float8_e4m3fn), requires_grad=False)
+        wo_b.weight_scale_inv = nn.Parameter(torch.zeros((hidden // 32, cols // 32), dtype=torch.uint8), requires_grad=False)
+        return tl_wo.TileLangWOProjection(wo_a, wo_b, groups=groups, rank_width=rank_width)
+
+    # Ring4 + unequal groups: skip peer binding on all 4 ranks.
+    monkeypatch.setattr(collectives, "ring4_relay", lambda: True)
+    projs = [make_proj(g) for g in unequal_groups]
+    for proj in projs:
+        proj.enable_sp(unequal_groups)
+        assert proj.sp_rank_groups == ()
+        assert not proj.can_project_sp(sp_prefill.SPRows(tokens, 4, 0))
+
+    # Even if sp_shards were pre-populated, can_project_sp rejects unequal ring4.
+    projs[0].sp_shards = tuple(p.b for p in projs)
+    assert not projs[0].can_project_sp(sp_prefill.SPRows(tokens, 4, 0))
+
+    # Equal 4-rank ring and mixed direct topology still bind SP.
+    eq = make_proj(2)
+    eq.enable_sp(equal_groups)
+    assert eq.sp_rank_groups == equal_groups
+    monkeypatch.setattr(collectives, "ring4_relay", lambda: False)
+    mixed_direct = make_proj(3)
+    mixed_direct.enable_sp(unequal_groups)
+    assert mixed_direct.sp_rank_groups == unequal_groups
+    mixed_direct.sp_shards = tuple(p.b for p in projs)
+    assert mixed_direct.can_project_sp(sp_prefill.SPRows(tokens, 4, 0))
+
+    # End-to-end fallback check: _o_proj falls back to project_reduce_scatter
+    # and matches the rank-order FP32 sum across all 4 ranks (including rank 3 width 0).
+    monkeypatch.setattr(collectives, "ring4_relay", lambda: True)
+    monkeypatch.setattr(l2_prefetch, "issue", lambda *a, **k: None)
+    monkeypatch.setattr(sp_prefill, "wo_slices", lambda _rows: slices)
+    monkeypatch.setattr(columns, "zero_", lambda out: out.zero_())
+
+    gen = torch.Generator().manual_seed(7500 + tokens * 10 + slices)
+    per_rank_full = [
+        (torch.randn((tokens, hidden), generator=gen) * 0.5).bfloat16()
+        if g > 0
+        else torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+        for g in unequal_groups
+    ]
+    sp0 = sp_prefill.SPRows(tokens, 4, 0)
+    local = sp0.local_rows
+    padded = sp0.padded_rows
+    padded_ref = [
+        torch.cat([t, torch.zeros((padded - tokens, hidden), dtype=torch.bfloat16)], dim=0)
+        for t in per_rank_full
+    ]
+
+    for rank in range(4):
+        layer = object.__new__(attention.DeepseekV41Attention)
+        layer.hidden_size = hidden
+        layer._l2pf_ffn = None
+
+        class _FallbackWO:
+            def __init__(self, proj, full_out):
+                self._proj = proj
+                self._full = full_out
+            def can_project_sp(self, sp_rows):
+                return self._proj.can_project_sp(sp_rows)
+            def project_sp(self, *a, **k):
+                raise AssertionError("unequal ring4 must fall back to project_reduce_scatter")
+            def __call__(self, o_slice, out):
+                # o_slice[:, 0, 0] carries the row index into _full
+                idx = o_slice[:, 0, 0].long()
+                out[: o_slice.shape[0]].copy_(self._full[idx])
+                return out
+
+        layer._wo_projection_weights = _FallbackWO(projs[rank], per_rank_full[rank])
+        sp_r = sp_prefill.SPRows(tokens, 4, rank)
+
+        def fake_prs(project, row_shape, dtype, device, slices=1, then=None, _rank=rank):
+            local_buf = torch.zeros((padded, *row_shape), dtype=dtype, device=device)
+            bounds = [tokens * i // max(slices, 1) for i in range(max(slices, 1) + 1)]
+            for lo, hi in zip(bounds, bounds[1:]):
+                if hi > lo:
+                    project(lo, hi, local_buf[lo:hi])
+            if then is not None:
+                then()
+            parts = [
+                local_buf[rank * local : (rank + 1) * local]
+                if p == _rank
+                else padded_ref[p][rank * local : (rank + 1) * local]
+                for p in range(4)
+            ]
+            total = parts[0].float()
+            for part in parts[1:]:
+                total += part.float()
+            return total.to(dtype)
+
+        monkeypatch.setattr(sp_r, "project_reduce_scatter", fake_prs)
+        o_in = torch.arange(tokens, dtype=torch.bfloat16).view(tokens, 1, 1)
+        got = layer._o_proj(o_in, sp_rows=sp_r)
+        want = padded_ref[0][rank * local : (rank + 1) * local].float()
+        for p in range(1, 4):
+            want += padded_ref[p][rank * local : (rank + 1) * local].float()
+        assert torch.equal(got, want.to(torch.bfloat16))
