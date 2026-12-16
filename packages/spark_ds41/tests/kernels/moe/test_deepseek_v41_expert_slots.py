@@ -2108,3 +2108,199 @@ def test_pool_prefill_current_chunk_recency_prevents_cross_layer_ping_pong(
         assert misses_after_chunk2 == misses_after_chunk1
     finally:
         pool.close()
+
+
+def test_decode_split_routes_bounds_511_512_513_1024_and_no_mutation_on_error():
+    """``decode_split_routes`` handles up to 1024 distinct hits/misses without
+    stack overflow and rejects invalid geometries before mutating any output."""
+    import ctypes
+    import struct
+
+    from spark_ds41.expert_slots import _native
+
+    mod = _native.load()
+    for n in (511, 512, 513, 1024):
+        for is_int64 in (0, 1):
+            ctype = ctypes.c_int64 if is_int64 else ctypes.c_int32
+            for all_hits in (True, False):
+                tk = (ctype * n)(*range(n))
+                e2s = (ctypes.c_int32 * n)(*(range(n) if all_hits else [-1] * n))
+                hit_out = (ctype * n)(*([-9] * n))
+                miss_out = (ctype * n)(*([-9] * n))
+                combine = (ctypes.c_int32 * n)(*([-9] * n))
+                slot_prob = (ctypes.c_uint8 * n)(*([1] * n))
+                slot_lc = (ctypes.c_int64 * n)()
+                slot_score = (ctypes.c_float * n)()
+                exp_scores = (ctypes.c_float * n)()
+                n_hits, n_misses, la_prom, max_row, miss_bytes, hit_bytes = (
+                    mod.decode_split_routes(
+                        ctypes.addressof(tk),
+                        n,
+                        is_int64,
+                        n,
+                        ctypes.addressof(e2s),
+                        ctypes.addressof(hit_out),
+                        ctypes.addressof(miss_out),
+                        ctypes.addressof(combine),
+                        ctypes.addressof(slot_prob),
+                        ctypes.addressof(slot_lc),
+                        ctypes.addressof(slot_score),
+                        ctypes.addressof(exp_scores),
+                        42,
+                        100.0,
+                        1,
+                        n,
+                    )
+                )
+                assert max_row == n
+                if all_hits:
+                    assert n_hits == n and n_misses == 0 and la_prom == n
+                    assert list(struct.unpack(f"<{n}i", hit_bytes)) == list(range(n))
+                else:
+                    assert n_hits == 0 and n_misses == n and la_prom == 0
+                    assert list(struct.unpack(f"<{n}i", miss_bytes)) == list(range(n))
+
+    for bad_n, bad_exp, bad_topk, bad_slots in (
+        (0, 8, 1, 8),
+        (1025, 1024, 1, 1024),
+        (8, 1025, 1, 8),
+        (8, 8, 0, 8),
+        (8, 8, 1, 0),
+    ):
+        tk = (ctypes.c_int32 * 8)(*range(8))
+        e2s = (ctypes.c_int32 * 8)(*range(8))
+        hit_out = (ctypes.c_int32 * 8)(*([-7] * 8))
+        miss_out = (ctypes.c_int32 * 8)(*([-7] * 8))
+        combine = (ctypes.c_int32 * 8)(*([-7] * 8))
+        slot_prob = (ctypes.c_uint8 * 8)(*([1] * 8))
+        slot_lc = (ctypes.c_int64 * 8)(*([99] * 8))
+        slot_score = (ctypes.c_float * 8)(*([3.5] * 8))
+        exp_scores = (ctypes.c_float * 8)(*([2.5] * 8))
+        with pytest.raises(ValueError, match="geometry out of range"):
+            mod.decode_split_routes(
+                ctypes.addressof(tk),
+                bad_n,
+                0,
+                bad_exp,
+                ctypes.addressof(e2s),
+                ctypes.addressof(hit_out),
+                ctypes.addressof(miss_out),
+                ctypes.addressof(combine),
+                ctypes.addressof(slot_prob),
+                ctypes.addressof(slot_lc),
+                ctypes.addressof(slot_score),
+                ctypes.addressof(exp_scores),
+                7,
+                100.0,
+                bad_topk,
+                bad_slots,
+            )
+        assert list(hit_out) == [-7] * 8
+        assert list(miss_out) == [-7] * 8
+        assert list(combine) == [-7] * 8
+        assert list(slot_prob) == [1] * 8
+        assert list(slot_lc) == [99] * 8
+
+
+def test_pool_reader_promotes_past_64_and_256_slots_without_truncation(
+    tmp_path: Path, monkeypatch
+):
+    """Promoting >64 queued and >256 active slots submits all remaining I/O,
+    finalizes every slot ready, and rejects invalid promotion lists cleanly."""
+    import array
+    import ctypes
+    import mmap
+
+    from spark_ds41.expert_slots import _native
+
+    mod = _native.load()
+    monkeypatch.setenv("SPARK_DS41F_READER_PRED_CAP_BYTES", "4096")
+    monkeypatch.setenv("SPARK_DS41F_READER_KNEE_BYTES", "4096")
+    monkeypatch.setenv("SPARK_DS41F_READER_PIECE_BYTES", "4096")
+
+    w13_tiles, w13_codes, w13_base, w13_meta = 8192, 1024, 1024, 4096
+    w2_tiles, w2_codes, w2_base, w2_meta = 8192, 1024, 1024, 4096
+    rec = w13_tiles + w13_meta + w2_tiles + w2_meta
+    num_exp = 280
+    pack = tmp_path / "layer_prom.bin"
+    with pack.open("wb") as handle:
+        for e in range(num_exp):
+            handle.write(bytes([(e % 250) + 1]) * rec)
+
+    def _aligned_buf(nbytes: int):
+        mm = mmap.mmap(-1, max(4096, nbytes))
+        addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+        return mm, addr
+
+    for n_prom in (65, 270):
+        total_slots = n_prom + 4
+        bufs = [
+            _aligned_buf(total_slots * w13_tiles),
+            _aligned_buf(total_slots * w13_codes),
+            _aligned_buf(total_slots * w13_base),
+            _aligned_buf(total_slots * w2_tiles),
+            _aligned_buf(total_slots * w2_codes),
+            _aligned_buf(total_slots * w2_base),
+            _aligned_buf(2 * 64 * max(w13_meta, w2_meta)),
+            _aligned_buf(total_slots),
+        ]
+        try:
+            cap = mod.open_pool_reader(
+                total_slots,
+                bufs[0][1],
+                w13_tiles,
+                bufs[1][1],
+                w13_codes,
+                0,
+                0,
+                bufs[2][1],
+                w13_base,
+                w13_meta,
+                bufs[3][1],
+                w2_tiles,
+                bufs[4][1],
+                w2_codes,
+                0,
+                0,
+                bufs[5][1],
+                w2_base,
+                w2_meta,
+                bufs[6][1],
+                bufs[7][1],
+                64,
+            )
+            try:
+                fidx = mod.register_pool_file(cap, str(pack), num_exp)
+                fidxs = array.array("i", [fidx] * n_prom)
+                exps = array.array("i", range(n_prom))
+                slots = array.array("i", range(n_prom))
+                mod.submit_pool_reads(cap, fidxs, exps, slots, True)
+                empty = array.array("i")
+
+                with pytest.raises(ValueError, match="out of range"):
+                    mod.submit_pool_reads(
+                        cap,
+                        empty,
+                        empty,
+                        empty,
+                        False,
+                        array.array("i", [0, total_slots + 1]),
+                    )
+                assert mod.stats(cap)["bg_promoted"] == 0
+
+                mod.submit_pool_reads(cap, empty, empty, empty, False, slots)
+                mod.wait_role(cap, 2)
+                st = mod.stats(cap)
+                assert st["bg_promoted"] == n_prom
+                assert st["experts_loaded"] == n_prom
+                w13_mm, w2_mm, ready_mm = bufs[0][0], bufs[3][0], bufs[7][0]
+                for i in range(n_prom):
+                    want = (i % 250) + 1
+                    assert ready_mm[i] == 1
+                    assert w13_mm[i * w13_tiles] == want
+                    assert w2_mm[i * w2_tiles] == want
+            finally:
+                mod.close_reader(cap)
+        finally:
+            for mm, _ in bufs:
+                mm.close()

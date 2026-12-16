@@ -45,6 +45,8 @@
 #define PACK_HEADER_BYTES 4096u
 #define MAX_POOL_FILES 128u
 #define MAX_BG_QUEUE 512u
+#define MAX_DECODE_ROUTES 1024
+#define MAX_DECODE_ROUTE_WORDS (MAX_DECODE_ROUTES / 64)
 #define POOL_CHUNK_TARGET (384ull * 1024ull * 1024ull)
 #define DEFAULT_PIECE_BYTES (2ull * 1024ull * 1024ull)
 #define DEFAULT_KNEE_BYTES (24ull * 1024ull * 1024ull)
@@ -167,8 +169,9 @@ typedef struct {
     int16_t *slot_bg_qidx;
     int32_t *aborted_done;
     unsigned aborted_done_cnt;
-    uint32_t promoted_active[256];
+    uint32_t *promoted_active;
     unsigned promoted_active_cnt;
+    unsigned promoted_active_cap;
     bg_req_t bg_queue[MAX_BG_QUEUE];
     unsigned bg_queue_active;
 
@@ -816,6 +819,10 @@ static void reader_close(expert_slot_reader_t *r) {
     r->slot_bg_qidx = NULL;
     free(r->aborted_done);
     r->aborted_done = NULL;
+    free(r->promoted_active);
+    r->promoted_active = NULL;
+    r->promoted_active_cnt = 0;
+    r->promoted_active_cap = 0;
     r->slot_ready = NULL;
     free(r->evict_lc_scratch);
     r->evict_lc_scratch = NULL;
@@ -1492,6 +1499,8 @@ static PyObject *py_open_pool_reader(PyObject *self, PyObject *args) {
         r->slot_aborted = (uint8_t *)calloc(total_slots, sizeof(uint8_t));
         r->slot_bg_qidx = (int16_t *)malloc((size_t)total_slots * sizeof(int16_t));
         r->aborted_done = (int32_t *)malloc((size_t)total_slots * sizeof(int32_t));
+        r->promoted_active = (uint32_t *)malloc((size_t)total_slots * sizeof(uint32_t));
+        r->promoted_active_cap = total_slots;
         r->evict_lc_scratch = (int64_t *)malloc((size_t)total_slots * sizeof(int64_t));
         r->evict_prot_scratch = (uint8_t *)calloc(total_slots, sizeof(uint8_t));
         r->w13_meta_free = (uint32_t *)malloc((size_t)r->meta_staging_slots * sizeof(uint32_t));
@@ -1499,6 +1508,7 @@ static PyObject *py_open_pool_reader(PyObject *self, PyObject *args) {
         if (r->slot_bg_w13_inf == NULL || r->slot_bg_w2_inf == NULL ||
             r->slot_promoted == NULL || r->slot_aborted == NULL ||
             r->slot_bg_qidx == NULL || r->aborted_done == NULL ||
+            r->promoted_active == NULL ||
             r->evict_lc_scratch == NULL || r->evict_prot_scratch == NULL ||
             r->w13_meta_free == NULL || r->w2_meta_free == NULL) {
             reader_close(r);
@@ -2019,6 +2029,56 @@ static PyObject *py_submit_pool_reads(PyObject *self, PyObject *args) {
         qsort(reqs, (size_t)count, sizeof(pool_slot_req_t), cmp_pool_slot_req);
     }
 
+    bg_req_t *prom_saved = NULL;
+    if (!is_background && prom_count > 0) {
+        prom_saved = (bg_req_t *)malloc((size_t)prom_count * sizeof(bg_req_t));
+        uint8_t *prom_seen = (uint8_t *)calloc(r->dynamic_slots, sizeof(uint8_t));
+        if (prom_saved == NULL || prom_seen == NULL) {
+            free(prom_seen);
+            free(prom_saved);
+            free(reqs);
+            PyBuffer_Release(&files_buf);
+            PyBuffer_Release(&experts_buf);
+            PyBuffer_Release(&slots_buf);
+            if (has_prom) PyBuffer_Release(&prom_buf);
+            return PyErr_NoMemory();
+        }
+        unsigned new_prom_needed = 0u;
+        for (unsigned i = 0; i < prom_count; i++) {
+            unsigned d = (unsigned)prom_slots[i];
+            if (prom_seen[d] != 0u) {
+                continue;
+            }
+            prom_seen[d] = 1u;
+            if (r->slot_ready != NULL &&
+                __atomic_load_n(&r->slot_ready[d], __ATOMIC_ACQUIRE) != 0u) {
+                continue;
+            }
+            if (r->slot_promoted != NULL && r->slot_promoted[d] == 0u) {
+                new_prom_needed++;
+            }
+        }
+        free(prom_seen);
+        if (r->promoted_active == NULL ||
+            r->promoted_active_cnt + new_prom_needed > r->promoted_active_cap) {
+            unsigned needed_total = r->promoted_active_cnt + new_prom_needed;
+            unsigned cap = r->promoted_active_cap;
+            free(prom_saved);
+            free(reqs);
+            PyBuffer_Release(&files_buf);
+            PyBuffer_Release(&experts_buf);
+            PyBuffer_Release(&slots_buf);
+            if (has_prom) PyBuffer_Release(&prom_buf);
+            PyErr_Format(
+                PyExc_ValueError,
+                "promoted slot count %u exceeds reader capacity %u",
+                needed_total,
+                cap
+            );
+            return NULL;
+        }
+    }
+
     char err_buf[256] = {0};
     int err = 0;
 
@@ -2047,7 +2107,6 @@ static PyObject *py_submit_pool_reads(PyObject *self, PyObject *args) {
         }
     } else if (!is_background) {
         /* Demand read + zero-duplicate promotion of any in-flight/queued bg slots. */
-        bg_req_t prom_saved[64];
         unsigned prom_saved_cnt = 0;
 
         for (unsigned i = 0; i < prom_count; i++) {
@@ -2060,16 +2119,12 @@ static PyObject *py_submit_pool_reads(PyObject *self, PyObject *args) {
                 r->slot_promoted[d] = 1u;
                 r->pending_w13 += r->slot_bg_w13_inf[d];
                 r->pending_w2 += r->slot_bg_w2_inf[d];
-                if (r->promoted_active_cnt < 256u) {
-                    r->promoted_active[r->promoted_active_cnt++] = d;
-                }
+                r->promoted_active[r->promoted_active_cnt++] = d;
                 r->bg_promoted++;
             }
             int qidx = (r->slot_bg_qidx != NULL) ? (int)r->slot_bg_qidx[d] : -1;
             if (qidx >= 0 && qidx < (int)MAX_BG_QUEUE && r->bg_queue[qidx].active) {
-                if (prom_saved_cnt < 64u) {
-                    prom_saved[prom_saved_cnt++] = r->bg_queue[qidx];
-                }
+                prom_saved[prom_saved_cnt++] = r->bg_queue[qidx];
                 r->bg_queue[qidx].active = false;
                 r->slot_bg_qidx[d] = -1;
                 if (r->bg_queue_active > 0) r->bg_queue_active--;
@@ -2284,6 +2339,7 @@ static PyObject *py_submit_pool_reads(PyObject *self, PyObject *args) {
     }
     Py_END_ALLOW_THREADS
 
+    free(prom_saved);
     free(reqs);
     PyBuffer_Release(&files_buf);
     PyBuffer_Release(&experts_buf);
@@ -2712,7 +2768,9 @@ static PyObject *py_decode_split_routes(PyObject *self, PyObject *args) {
         )) {
         return NULL;
     }
-    if (n_elem <= 0 || n_elem > 1024 || num_experts <= 0 || num_experts > 1024 || topk_cols <= 0) {
+    if (n_elem <= 0 || n_elem > MAX_DECODE_ROUTES ||
+        num_experts <= 0 || num_experts > MAX_DECODE_ROUTES ||
+        topk_cols <= 0 || total_slots <= 0) {
         PyErr_SetString(PyExc_ValueError, "decode_split_routes geometry out of range");
         return NULL;
     }
@@ -2725,10 +2783,10 @@ static PyObject *py_decode_split_routes(PyObject *self, PyObject *args) {
     float *exp_scores = (float *)(uintptr_t)exp_scores_ptr;
     float max_score = (float)max_score_d;
 
-    uint64_t seen_hit[16] = {0};
-    uint64_t seen_miss[16] = {0};
-    int32_t hit_slots[512];
-    int32_t miss_exps[512];
+    uint64_t seen_hit[MAX_DECODE_ROUTE_WORDS] = {0};
+    uint64_t seen_miss[MAX_DECODE_ROUTE_WORDS] = {0};
+    int32_t hit_slots[MAX_DECODE_ROUTES];
+    int32_t miss_exps[MAX_DECODE_ROUTES];
     int n_hits = 0;
     int n_misses = 0;
     int la_promoted = 0;
