@@ -484,4 +484,3 @@ def test_exchange_many_into_ring4(topology):
             if peer != r:
                 assert torch.equal(xq_out[r][peer], xq_in[peer][r])
                 assert torch.equal(sf_out[r][peer], sf_in[peer][r])
-

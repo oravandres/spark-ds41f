@@ -358,5 +358,3 @@ def test_wo_sp_overlap_bf16_tail_slice_guard(monkeypatch):
                 assert calls == [tokens], calls
         finally:
             wo.a = orig_a
-
-
